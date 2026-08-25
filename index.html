@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Simulador Interativo de Protoboard MB-102 | Starter Kit</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
+</head>
+<body>
+
+  <!-- HEADER NAVIGATION -->
+  <header>
+    <div class="brand">
+      <div class="brand-icon">⚡</div>
+      <div>
+        <h1>Lab Virtual MB-102</h1>
+      </div>
+      <span>830 PONTOS</span>
+    </div>
+
+    <div class="top-controls">
+      <!-- Circuit Examples Preset Selector -->
+      <select id="selectCircuitPreset" class="select-circuit" title="Carregar Projetos Prontos do Kit">
+        <option value="">📂 Carregar Circuito de Exemplo...</option>
+      </select>
+
+      <div class="control-group">
+        <!-- Power On/Off Switch -->
+        <button id="btnPowerSwitch" class="btn power-switch-btn" title="Ligar/Desligar Alimentação">
+          <span id="powerIcon">⚡</span>
+          <span id="powerText">5V ATIVO</span>
+        </button>
+
+        <!-- Voltage Selector (5V / 3.3V) -->
+        <select id="selectVoltage" class="select-circuit" style="padding: 4px 8px; font-size: 12px;">
+          <option value="5.0">5.0V</option>
+          <option value="3.3">3.3V</option>
+        </select>
+      </div>
+
+      <!-- Status Indicator Badge -->
+      <div id="statusBadge" class="status-badge">
+        <span class="status-dot">●</span>
+        <span id="statusText">Circuito Normal</span>
+      </div>
+
+      <div class="control-group">
+        <button id="btnMultimeterMode" class="btn" title="Ativar Multímetro Virtual">
+          📟 Multímetro
+        </button>
+        <button id="btnClearBoard" class="btn btn-danger" title="Limpar Protoboard">
+          🗑️ Limpar
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE -->
+  <main class="main-content">
+    
+    <!-- LEFT SIDEBAR: COMPONENT TOOLBOX -->
+    <aside class="sidebar-left">
+      <div class="sidebar-title">
+        <span>Componentes do Kit</span>
+        <span style="font-size: 10px; color: var(--accent-cyan);">AliExpress</span>
+      </div>
+
+      <!-- 1. Jumper Wires -->
+      <div class="tool-section">
+        <div class="tool-section-title">🧶 Fios Jumper</div>
+        <div class="wire-color-picker" id="wireColorPicker">
+          <div class="wire-color-swatch active" style="background-color: #ef4444;" data-color="#ef4444" title="Vermelho (+5V)"></div>
+          <div class="wire-color-swatch" style="background-color: #18181b;" data-color="#18181b" title="Preto (GND)"></div>
+          <div class="wire-color-swatch" style="background-color: #3b82f6;" data-color="#3b82f6" title="Azul"></div>
+          <div class="wire-color-swatch" style="background-color: #22c55e;" data-color="#22c55e" title="Verde"></div>
+          <div class="wire-color-swatch" style="background-color: #eab308;" data-color="#eab308" title="Amarelo"></div>
+          <div class="wire-color-swatch" style="background-color: #f97316;" data-color="#f97316" title="Laranja"></div>
+          <div class="wire-color-swatch" style="background-color: #f8fafc;" data-color="#f8fafc" title="Branco"></div>
+        </div>
+        <button id="btnToolWire" class="btn btn-primary" style="width: 100%; margin-top: 8px; justify-content: center; font-size: 12px;">
+          ✏️ Passar Fio Jumper
+        </button>
+      </div>
+
+      <!-- 2. Power & Actuators -->
+      <div class="tool-section">
+        <div class="tool-section-title">🔌 Alimentação & Som</div>
+        <div class="tool-grid">
+          <div class="tool-item" data-tool="power_module">
+            <span class="tool-item-icon">🔋</span>
+            <span class="tool-item-label">Módulo Fonte MB-102</span>
+          </div>
+          <div class="tool-item" data-tool="buzzer">
+            <span class="tool-item-icon">🔔</span>
+            <span class="tool-item-label">Buzzer Sonoro</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. LEDs -->
+      <div class="tool-section">
+        <div class="tool-section-title">💡 LEDs Coloridos (5mm)</div>
+        <div class="tool-grid">
+          <div class="tool-item" data-tool="led" data-color="red">
+            <span class="tool-item-icon">🔴</span>
+            <span class="tool-item-label">LED Vermelho</span>
+          </div>
+          <div class="tool-item" data-tool="led" data-color="green">
+            <span class="tool-item-icon">🟢</span>
+            <span class="tool-item-label">LED Verde</span>
+          </div>
+          <div class="tool-item" data-tool="led" data-color="blue">
+            <span class="tool-item-icon">🔵</span>
+            <span class="tool-item-label">LED Azul</span>
+          </div>
+          <div class="tool-item" data-tool="led" data-color="yellow">
+            <span class="tool-item-icon">🟡</span>
+            <span class="tool-item-label">LED Amarelo</span>
+          </div>
+          <div class="tool-item" data-tool="led" data-color="white">
+            <span class="tool-item-icon">⚪</span>
+            <span class="tool-item-label">LED Branco</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. Resistors -->
+      <div class="tool-section">
+        <div class="tool-section-title">⚡ Resistores (1/4W)</div>
+        <div class="tool-grid">
+          <div class="tool-item" data-tool="resistor" data-val="220">
+            <span class="tool-item-icon">〰️</span>
+            <span class="tool-item-label">220 Ω (LEDs)</span>
+          </div>
+          <div class="tool-item" data-tool="resistor" data-val="330">
+            <span class="tool-item-icon">〰️</span>
+            <span class="tool-item-label">330 Ω</span>
+          </div>
+          <div class="tool-item" data-tool="resistor" data-val="1000">
+            <span class="tool-item-icon">〰️</span>
+            <span class="tool-item-label">1 kΩ</span>
+          </div>
+          <div class="tool-item" data-tool="resistor" data-val="10000">
+            <span class="tool-item-icon">〰️</span>
+            <span class="tool-item-label">10 kΩ</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 5. Controls & Sensors -->
+      <div class="tool-section">
+        <div class="tool-section-title">🕹️ Controles & Sensores</div>
+        <div class="tool-grid">
+          <div class="tool-item" data-tool="button">
+            <span class="tool-item-icon">🔘</span>
+            <span class="tool-item-label">Push-Button</span>
+          </div>
+          <div class="tool-item" data-tool="potentiometer">
+            <span class="tool-item-icon">🎛️</span>
+            <span class="tool-item-label">Potenciômetro 10k</span>
+          </div>
+          <div class="tool-item" data-tool="ldr">
+            <span class="tool-item-icon">☀️</span>
+            <span class="tool-item-label">Sensor LDR</span>
+          </div>
+          <div class="tool-item" data-tool="transistor_npn">
+            <span class="tool-item-icon">⏚</span>
+            <span class="tool-item-label">Transistor NPN</span>
+          </div>
+        </div>
+      </div>
+
+    </aside>
+
+    <!-- CENTER CANVAS AREA -->
+    <section class="canvas-container" id="canvasContainer">
+      <div class="floating-hint" id="floatingHint">
+        <span>💡 Clique em um componente à esquerda e depois clique na protoboard para posicionar.</span>
+      </div>
+
+      <canvas id="circuitCanvas"></canvas>
+
+      <div class="canvas-floating-controls">
+        <button id="btnZoomIn" class="btn" title="Aumentar Zoom">➕</button>
+        <button id="btnZoomOut" class="btn" title="Diminuir Zoom">➖</button>
+        <button id="btnResetZoom" class="btn" title="Centralizar">🎯 Reset</button>
+        <button id="btnRotateSelected" class="btn" title="Girar Componente Selecionado (Tecla R)">🔄 Girar (R)</button>
+        <button id="btnDeleteSelected" class="btn btn-danger" title="Deletar Selecionado (Tecla Del)">❌ Excluir</button>
+      </div>
+    </section>
+
+    <!-- RIGHT SIDEBAR: INSPECTOR & ASSEMBLY GUIDE -->
+    <aside class="sidebar-right">
+      <div class="tabs-header">
+        <button class="tab-btn active" data-tab="tabInspector">🔍 Inspetor</button>
+        <button class="tab-btn" data-tab="tabGuide">📝 Guia Físico</button>
+        <button class="tab-btn" data-tab="tabMultimeter">📟 Multímetro</button>
+      </div>
+
+      <!-- TAB 1: INSPECTOR & DIAGNOSTICS -->
+      <div class="tab-content active" id="tabInspector">
+        
+        <!-- Selection Properties Card -->
+        <div class="card" id="cardSelectionProps">
+          <div class="card-title">
+            <span id="selectedCompTitle">Nenhum Selecionado</span>
+            <span id="selectedCompBadge" style="font-size: 10px; color: var(--text-muted);">Clique no circuito</span>
+          </div>
+          <div id="selectedCompDetails" style="font-size: 12px; color: var(--text-muted); line-height: 1.5;">
+            Selecione qualquer resistor, LED, botão ou potenciômetro para ajustar seus parâmetros ou interagir.
+          </div>
+        </div>
+
+        <!-- Global Circuit Status & Telemetry Card -->
+        <div class="card">
+          <div class="card-title">
+            <span>Telemetria do Circuito</span>
+            <span style="color: var(--accent-green);">● AO VIVO</span>
+          </div>
+          <div class="stat-grid">
+            <div class="stat-box">
+              <div class="stat-label">Tensão Fonte</div>
+              <div class="stat-value" id="statVoltage">5.0 V</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Corrente Total</div>
+              <div class="stat-value" id="statCurrent">0 mA</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Potência</div>
+              <div class="stat-value" id="statPower">0 mW</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Componentes</div>
+              <div class="stat-value" id="statCount">0</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Real-time Diagnostic Log Card -->
+        <div class="card">
+          <div class="card-title">
+            <span>Diagnósticos e Alertas</span>
+          </div>
+          <div class="log-box" id="diagnosticLogs">
+            <div class="log-item">Sistema iniciado. Pronto para simulação.</div>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- TAB 2: STEP-BY-STEP PHYSICAL ASSEMBLY GUIDE -->
+      <div class="tab-content" id="tabGuide">
+        <div class="card">
+          <div class="card-title">
+            <span id="guideCircuitTitle">Montagem na Protoboard Real</span>
+          </div>
+          <p id="guideCircuitDesc" style="font-size: 12px; color: var(--text-muted); line-height: 1.5;">
+            Siga as instruções abaixo para espetar os componentes exatamente nas mesmas posições da sua protoboard física MB-102.
+          </p>
+          <div class="step-list" id="guideStepList">
+            <div class="step-item">1. Monte seu circuito no simulador ou escolha um exemplo no topo para gerar o passo a passo.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: DIGITAL MULTIMETER -->
+      <div class="tab-content" id="tabMultimeter">
+        <div class="card">
+          <div class="card-title">
+            <span>Multímetro Digital DC</span>
+            <span style="font-size: 10px; color: var(--accent-cyan);">PONTAS DE PROVA</span>
+          </div>
+
+          <div class="multimeter-display">
+            <div class="multimeter-lcd" id="multimeterLcd">0.000 V</div>
+            <div class="multimeter-unit" id="multimeterModeText">Tensão Contínua (DCV)</div>
+          </div>
+
+          <div class="multimeter-probes">
+            <div class="probe-indicator red" id="probeRedStatus">Ponta Vermelha (+): Nenhuma</div>
+            <div class="probe-indicator black" id="probeBlackStatus">Ponta Preta (COM): GND</div>
+          </div>
+
+          <div style="font-size: 11px; color: var(--text-muted); line-height: 1.4; margin-top: 6px;">
+            💡 <b>Como usar:</b> Com o modo multímetro ativo, clique em qualquer furo da protoboard para posicionar a ponta vermelha e medir a tensão naquele nó.
+          </div>
+        </div>
+      </div>
+
+    </aside>
+
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
