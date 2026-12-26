@@ -73,16 +73,6 @@ header {
   color: #ffffff;
 }
 
-.brand span {
-  font-size: 11px;
-  color: var(--accent-cyan);
-  font-family: 'JetBrains Mono', monospace;
-  background: rgba(6, 182, 212, 0.12);
-  padding: 2px 6px;
-  border-radius: 4px;
-  margin-left: 6px;
-}
-
 .top-controls {
   display: flex;
   align-items: center;
@@ -268,6 +258,7 @@ header {
   text-align: center;
   gap: 6px;
   cursor: pointer;
+  font-family: inherit;
   transition: all 0.15s ease;
 }
 
@@ -282,10 +273,6 @@ header {
   background: rgba(6, 182, 212, 0.15);
   border-color: var(--accent-cyan);
   box-shadow: 0 0 10px rgba(6, 182, 212, 0.3);
-}
-
-.tool-item-icon {
-  font-size: 20px;
 }
 
 .tool-item-label {
@@ -338,8 +325,6 @@ canvas#circuitCanvas {
   cursor: crosshair;
   touch-action: none;
   background: #1e293b;
-  border-radius: 12px;
-  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 .canvas-floating-controls {
@@ -646,6 +631,133 @@ canvas#circuitCanvas {
 .color-band {
   width: 6px;
   height: 100%;
+}
+
+/* --- WORK AREAS --- */
+.mode-btn {
+  white-space: nowrap;
+}
+
+.mode-btn.active {
+  background: var(--accent-cyan);
+  color: #04232b;
+  font-weight: 700;
+}
+
+.top-controls {
+  min-width: 0;
+}
+
+#selectCircuitPreset {
+  flex: 0 1 230px;
+  width: 230px;
+  min-width: 80px;
+}
+
+#selectVoltage {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.brand h1,
+.top-controls .btn,
+.status-badge {
+  white-space: nowrap;
+}
+
+body:not([data-mode="breadboard"]) .breadboard-only,
+body[data-mode="schematic"] .not-schematic {
+  display: none;
+}
+
+/* Symbols are drawn in black: give them paper */
+body[data-mode="schematic"] .tool-item-thumb {
+  background: #fdfdf9;
+  border-radius: 4px;
+}
+
+.btn-block {
+  width: 100%;
+  margin-top: 8px;
+  justify-content: center;
+  font-size: 12px;
+}
+
+.prop-group + .prop-group {
+  margin-top: 8px;
+}
+
+.prop-readings {
+  font-size: 12px;
+  margin-top: 8px;
+  color: var(--text-muted);
+}
+
+.prop-readings b {
+  color: var(--text-main);
+}
+
+.prop-pins {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-color);
+}
+
+.prop-pins div {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: #38bdf8;
+  margin-top: 4px;
+}
+
+.calc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.calc-table th,
+.calc-table td {
+  padding: 6px 4px;
+  text-align: right;
+  border-bottom: 1px solid var(--border-color);
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.calc-table th:first-child {
+  text-align: left;
+  color: #38bdf8;
+}
+
+.calc-table small {
+  display: block;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.calc-equivalent {
+  margin-top: 10px;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+@media (max-width: 1250px) {
+  .top-controls {
+    gap: 8px;
+  }
+}
+
+@media (max-width: 1350px) {
+  .brand h1 {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 /* Scrollbars */

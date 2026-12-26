@@ -25,7 +25,7 @@ function limitJunction(vNew, vOld, is, nvt) {
 }
 
 /** Gaussian elimination with partial pivoting. Destroys `a` and `b`. */
-function solveLinear(a, b) {
+export function solveLinear(a, b) {
   const n = b.length;
   for (let col = 0; col < n; col++) {
     let pivot = col;
@@ -80,11 +80,12 @@ export function npnTerminalCurrents(q, voltages) {
  * @param {number} net.nodeCount
  * @param {Map<number, number>} net.fixed          node -> imposed voltage
  * @param {{a,b,r}[]} net.resistors
+ * @param {{a,b,i}[]} net.sources          current sources, pushing i into node a and out of b
  * @param {{a,k,is,nvt}[]} net.diodes
  * @param {{c,b,e,is,bf,br,vt}[]} net.npns
  * @returns {{ voltages: Float64Array, converged: boolean }}
  */
-export function solveDC({ nodeCount, fixed, resistors = [], diodes = [], npns = [] }) {
+export function solveDC({ nodeCount, fixed, resistors = [], sources = [], diodes = [], npns = [] }) {
   const n = nodeCount;
   let v = new Float64Array(n);
   for (const [node, volts] of fixed) v[node] = volts;
@@ -101,6 +102,11 @@ export function solveDC({ nodeCount, fixed, resistors = [], diodes = [], npns = 
       const c = 1 / r;
       g[a][a] += c; g[b][b] += c;
       g[a][b] -= c; g[b][a] -= c;
+    }
+
+    for (const { a, b, i } of sources) {
+      rhs[a] += i;
+      rhs[b] -= i;
     }
 
     diodes.forEach((d, idx) => {

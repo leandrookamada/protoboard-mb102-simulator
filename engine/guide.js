@@ -3,7 +3,7 @@
  * so the instructions always match the circuit being simulated.
  */
 
-import { WIRE_COLORS, LED_COLORS, getResistorBands, formatResistance } from './components.js';
+import { WIRE_COLORS, LED_COLORS, getResistorBands, formatResistance, formatSI } from './components.js';
 
 /** Which side the flat face of a PN2222A points to, given its hole positions. */
 function flatSide(board, comp) {
@@ -63,4 +63,56 @@ export function buildAssemblySteps(board, components, tip = null) {
   }
   if (tip) steps.push(tip);
   return steps;
+}
+
+/** Steps to join real parts by their legs, without breadboard. */
+export function buildBenchSteps(surface, components, tip = null) {
+  const parts = components.filter(c => c.type !== 'wire');
+  if (parts.length === 0) return [];
+
+  const joints = new Map(); // point -> legs meeting there
+  let wireCount = 0;
+  for (const c of components) {
+    const name = c.type === 'wire' ? `fio ${++wireCount}` : c.displayName;
+    for (const p of c.pins) {
+      if (!joints.has(p.pinId)) joints.set(p.pinId, []);
+      const leg = p.name.replace(/ \(.*/, '').toLowerCase();
+      joints.get(p.pinId).push({ comp: c, text: `<b>${name}</b> (${leg})` });
+    }
+  }
+
+  const list = parts.map(c => c.displayName).join(', ');
+  const steps = [`Separe as peças: ${list}${wireCount ? ` e ${wireCount} fio(s)` : ''}.`];
+  // Batteries last, so that nothing is powered while the rest is being joined
+  const connected = [...joints.values()].filter(legs => legs.length > 1);
+  const hasBattery = legs => legs.some(l => l.comp.type === 'battery');
+  for (const legs of [...connected.filter(l => !hasBattery(l)), ...connected.filter(hasBattery)]) {
+    steps.push(`Junte ${legs.map(l => l.text).join(' com ')}.`);
+  }
+  const loose = [...joints.values()].filter(legs => legs.length === 1 && legs[0].comp.type !== 'button');
+  if (loose.length) steps.push(`Ainda soltos: ${loose.map(l => l[0].text).join(', ')}.`);
+  if (tip) steps.push(tip);
+  return steps;
+}
+
+/** Voltage, current and power of each part, as in a school exercise. */
+export function buildCalculations(components) {
+  const rows = [];
+  for (const c of components) {
+    if (c.type === 'battery') {
+      rows.push({ label: c.label, value: `${formatSI(c.voltage, 'V')}`, u: c.isOn ? c.voltage : 0, i: c.current });
+    } else if (c.type === 'resistor' || c.type === 'lamp') {
+      rows.push({ label: c.label, value: formatResistance(c.resistance), u: c.voltageDrop, i: c.current });
+    }
+  }
+  const table = rows.map(({ label, value, u, i }) => ({
+    label, value, u: formatSI(u, 'V'), i: formatSI(i, 'A'), p: formatSI(u * i, 'W')
+  }));
+
+  const batteries = components.filter(c => c.type === 'battery' && c.isOn);
+  const [source] = batteries;
+  const equivalent = batteries.length === 1 && source.current > 1e-6
+    ? `R<sub>eq</sub> = U ÷ I = ${formatSI(source.voltage, 'V')} ÷ ${formatSI(source.current, 'A')} = <b>${formatSI(source.voltage / source.current, 'Ω')}</b>`
+    : null;
+  return { table, equivalent };
 }

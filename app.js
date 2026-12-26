@@ -1,126 +1,238 @@
 /**
- * Application Controller for MB-102 Protoboard Simulator
+ * Application controller: three work areas (breadboard, bench and schematic)
+ * sharing the same canvas, tools, inspector and simulation engine.
  */
 
 import { BreadboardModel } from './engine/breadboard.js';
+import { BenchSurface, SchematicSurface } from './engine/surface.js';
 import { AudioEngine } from './engine/audio.js';
 import { CircuitSimulator } from './engine/simulator.js';
-import {
-  PowerModuleComponent,
-  ResistorComponent,
-  LedComponent,
-  PushButtonComponent,
-  PotentiometerComponent,
-  LdrComponent,
-  BuzzerComponent,
-  TransistorNpnComponent,
-  WireComponent,
-  LED_COLORS,
-  getResistorBands
-} from './engine/components.js';
-import { SAMPLE_CIRCUITS } from './engine/circuits.js';
-import { buildAssemblySteps } from './engine/guide.js';
+import { WireComponent, assignLabels, createComponent } from './engine/components.js';
+import { SAMPLE_CIRCUITS, BENCH_CIRCUITS, SCHEMATIC_CIRCUITS } from './engine/circuits.js';
+import { buildAssemblySteps, buildBenchSteps, buildCalculations } from './engine/guide.js';
+import { CurrentFlow, ParticleSystem } from './engine/effects.js';
 import {
   FLEXIBLE_TYPES,
+  chooseBend,
+  findFollowers,
   findOccupant,
   flipComponent,
   moveComponent,
+  moveFree,
+  moveFreeLeg,
   moveLeg,
-  planPlacement
+  planFreePlacement,
+  planPlacement,
+  rotateFree
 } from './engine/placement.js';
+import { Inspector } from './ui/inspector.js';
+import { renderPalette, renderWireColors } from './ui/palette.js';
 
 const DRAG_THRESHOLD = 6; // screen pixels before a press becomes a drag
-const DEFAULT_GUIDE_TITLE = 'Montagem na Protoboard Real';
-const DEFAULT_GUIDE_DESC = 'Passo a passo do circuito que está na tela, nos mesmos furos da sua protoboard física MB-102.';
+const LEAVE_TIME = 0.25; // s, fade-out of removed parts
+const $ = id => document.getElementById(id);
 
-const mA = amps => `${(amps * 1000).toFixed(1)} mA`;
-const kOhm = ohms => `${(ohms / 1000).toFixed(2)} kΩ`;
+const MODES = {
+  breadboard: {
+    createSurface: () => new BreadboardModel(),
+    circuits: SAMPLE_CIRCUITS,
+    hint: '💡 Clique em um componente à esquerda e depois na protoboard. Arraste peças ou pernas para mover.',
+    guideTab: '📝 Guia Físico',
+    guideTitle: 'Montagem na Protoboard Real',
+    guideDesc: 'Passo a passo do circuito que está na tela, nos mesmos furos da sua protoboard física MB-102.',
+    flowColor: '#fde047'
+  },
+  bench: {
+    createSurface: () => new BenchSurface(),
+    circuits: BENCH_CIRCUITS,
+    hint: '🔧 Sem protoboard: encoste a perna de uma peça na de outra e elas se ligam. Gire com R.',
+    guideTab: '📝 Guia Físico',
+    guideTitle: 'Montagem sem Protoboard',
+    guideDesc: 'Quais pernas unir para repetir na mão o circuito que está na tela.',
+    flowColor: '#fde047'
+  },
+  schematic: {
+    createSurface: () => new SchematicSurface(),
+    circuits: SCHEMATIC_CIRCUITS,
+    hint: '📐 Arraste a partir de um terminal para puxar um fio até outro. Gire o símbolo com R.',
+    guideTab: '📐 Cálculos',
+    guideTitle: 'Cálculos do Circuito',
+    guideDesc: 'Tensão (U), corrente (I) e potência (P) em cada componente.',
+    flowColor: '#f59e0b'
+  }
+};
+
+/** Everything that belongs to one work area and survives switching to another. */
+class Workspace {
+  constructor(mode, audioEngine) {
+    this.mode = mode;
+    this.surface = MODES[mode].createSurface();
+    this.simulator = new CircuitSimulator(this.surface, audioEngine);
+    this.components = [];
+    this.leaving = []; // removed parts still fading out: { comp, t }
+    this.selectedComponent = null;
+    this.preset = null; // example currently shown, until the user edits it
+    this.probeRedPin = null;
+    this.probeBlackPin = null; // null = GND
+    this.zoom = 1;
+    this.panX = 0;
+    this.panY = 0;
+    this.result = null;
+    this.particles = new ParticleSystem();
+    this.flow = new CurrentFlow();
+    this.joints = new Set(); // connected points, to highlight new ones
+  }
+}
 
 class App {
   constructor() {
-    this.canvas = document.getElementById('circuitCanvas');
+    this.canvas = $('circuitCanvas');
     this.ctx = this.canvas.getContext('2d');
-    this.container = document.getElementById('canvasContainer');
-
-    this.breadboard = new BreadboardModel();
+    this.container = $('canvasContainer');
     this.audioEngine = new AudioEngine();
-    this.simulator = new CircuitSimulator(this.breadboard, this.audioEngine);
 
-    this.components = [];
-    this.preset = null; // example currently on the board, until the user edits it
-    this.selectedComponent = null;
+    this.workspaces = {};
     this.activeTool = null; // 'wire', 'resistor', 'led', etc.
+    this.activeToolProps = {};
     this.wireColor = '#ef4444';
     this.wireStartPin = null;
-
-    // Multimeter State
     this.multimeterActive = false;
-    this.probeRedPin = null;
-    this.probeBlackPin = null; // null = GND
     this.activeProbe = 'red';
-
-    // Viewport Transform (Zoom & Pan)
-    this.zoom = 1.0;
-    this.panX = 0;
-    this.panY = 0;
-
-    // Interaction State
+    this.showFlow = true;
     this.hoveredPin = null;
-    this.gesture = null; // pointer press in progress: pan, drag or button press
+    this.gesture = null; // pointer press in progress: pan, component or wire
+    this.lastFrame = performance.now();
 
-    this.initCanvasSize();
+    this.inspector = new Inspector({
+      onEdit: () => { this.onCircuitEdited(); this.runSimulation(); },
+      onAdjust: () => { this.updatePowerButtonUI(); this.runSimulation(); },
+      describePin: id => this.describePin(id),
+      showsWireColor: () => this.mode !== 'schematic'
+    });
+
     this.initUI();
     this.initEvents();
+    this.setMode('breadboard');
 
-    // Load initial default circuit (1. LED com Resistor)
-    this.loadPresetCircuit('led_resistor');
-
-    // Start simulation & animation loop
     this.loop = this.loop.bind(this);
     requestAnimationFrame(this.loop);
   }
 
-  initCanvasSize() {
-    const rect = this.container.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    this.canvas.width = rect.width * dpr;
-    this.canvas.height = rect.height * dpr;
-    this.canvas.style.width = `${rect.width}px`;
-    this.canvas.style.height = `${rect.height}px`;
-    this.ctx.scale(dpr, dpr);
+  // ----------------------------------------------------
+  // WORK AREAS
+  // ----------------------------------------------------
+  get mode() { return this.ws.mode; }
+  get surface() { return this.ws.surface; }
+  get components() { return this.ws.components; }
+  set components(list) { this.ws.components = list; }
+  get selectedComponent() { return this.ws.selectedComponent; }
+  get isFree() { return this.surface.sharesPoints; }
 
-    // Fit the whole board in the available area
-    const dim = this.breadboard.getDimensions();
-    const margin = 20;
-    this.zoom = Math.max(0.4, Math.min(1.5, (rect.width - margin * 2) / dim.width, (rect.height - margin * 2) / dim.height));
-    this.panX = Math.max(margin, (rect.width - dim.width * this.zoom) / 2);
-    this.panY = Math.max(margin, (rect.height - dim.height * this.zoom) / 2);
-  }
+  setMode(mode) {
+    if (this.ws?.mode === mode) return;
+    this.setTool(null);
+    if (this.multimeterActive) this.setMultimeter(false);
+    this.gesture = null;
+    this.hoveredPin = null;
 
-  initUI() {
-    // Populate Circuit Presets Dropdown
-    const select = document.getElementById('selectCircuitPreset');
-    SAMPLE_CIRCUITS.forEach(c => {
+    const isNew = !this.workspaces[mode];
+    if (isNew) this.workspaces[mode] = new Workspace(mode, this.audioEngine);
+    this.ws = this.workspaces[mode];
+    const conf = MODES[mode];
+
+    document.body.dataset.mode = mode;
+    document.querySelectorAll('.mode-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.mode === mode);
+      b.setAttribute('aria-pressed', b.dataset.mode === mode);
+    });
+    $('btnRotateSelected').textContent = this.isFree ? '🔄 Girar (R)' : '🔄 Inverter (R)';
+    $('guideTabBtn').textContent = conf.guideTab;
+    renderPalette($('palette'), mode, (item, button) => {
+      this.setTool(item.tool, item);
+      button.classList.add('active');
+    });
+
+    const select = $('selectCircuitPreset');
+    select.innerHTML = '<option value="">📂 Carregar Circuito de Exemplo...</option>';
+    conf.circuits.forEach((c) => {
       const opt = document.createElement('option');
       opt.value = c.id;
       opt.textContent = `${c.title} (${c.difficulty})`;
       select.appendChild(opt);
     });
 
-    select.addEventListener('change', (e) => {
-      if (e.target.value) {
-        this.loadPresetCircuit(e.target.value);
-      }
+    this.resizeCanvas();
+    if (isNew) {
+      this.loadPresetCircuit(conf.circuits[0].id);
+    } else {
+      select.value = this.ws.preset?.id ?? '';
+      this.updateGuideUI();
+      this.updatePowerButtonUI();
+      this.runSimulation();
+      this.inspector.show(this.selectedComponent);
+    }
+    this.setHint(conf.hint);
+  }
+
+  describePin(pinId) {
+    if (!this.isFree) return this.surface.describePin(pinId);
+    const others = this.components.filter(c => c !== this.selectedComponent && c.pins.some(p => p.pinId === pinId));
+    if (others.length === 0) return this.surface.probePoint(pinId, this.components) === pinId ? 'solto' : 'fio';
+    return others.map(c => c.label ?? (c.type === 'ground' ? 'terra' : 'fio')).join(', ');
+  }
+
+  resizeCanvas() {
+    const rect = this.container.getBoundingClientRect();
+    this.dpr = window.devicePixelRatio || 1;
+    this.viewWidth = rect.width;
+    this.viewHeight = rect.height;
+    this.canvas.width = rect.width * this.dpr;
+    this.canvas.height = rect.height * this.dpr;
+    this.canvas.style.width = `${rect.width}px`;
+    this.canvas.style.height = `${rect.height}px`;
+    this.fitView();
+  }
+
+  /** Shows the whole breadboard, or everything drawn on a free surface. */
+  fitView() {
+    let box;
+    if (this.isFree) {
+      const pins = this.components.flatMap(c => c.pins.map(p => this.surface.getPin(p.pinId)));
+      const xs = pins.map(p => p.x);
+      const ys = pins.map(p => p.y);
+      const pad = this.surface.pitch * 4;
+      box = pins.length === 0
+        ? { x: -300, y: -200, w: 600, h: 400 }
+        : { x: Math.min(...xs) - pad, y: Math.min(...ys) - pad, w: Math.max(...xs) - Math.min(...xs) + pad * 2, h: Math.max(...ys) - Math.min(...ys) + pad * 2 };
+    } else {
+      const { width, height } = this.surface.getDimensions();
+      box = { x: 0, y: 0, w: width, h: height };
+    }
+    const margin = 20;
+    const bottom = this.isFree ? 60 : margin; // keep clear of the floating buttons
+    const w = this.viewWidth - margin * 2;
+    const h = this.viewHeight - margin - bottom;
+    this.ws.zoom = Math.max(0.4, Math.min(this.isFree ? 1.8 : 1.5, w / box.w, h / box.h));
+    this.ws.panX = Math.max(margin, margin + (w - box.w * this.ws.zoom) / 2) - box.x * this.ws.zoom;
+    this.ws.panY = Math.max(margin, margin + (h - box.h * this.ws.zoom) / 2) - box.y * this.ws.zoom;
+  }
+
+  // ----------------------------------------------------
+  // UI
+  // ----------------------------------------------------
+  initUI() {
+    document.querySelectorAll('.mode-btn').forEach(b => b.addEventListener('click', () => this.setMode(b.dataset.mode)));
+
+    $('selectCircuitPreset').addEventListener('change', (e) => {
+      if (e.target.value) this.loadPresetCircuit(e.target.value);
     });
 
-    // Power Switch
-    const btnPower = document.getElementById('btnPowerSwitch');
-    btnPower.addEventListener('click', () => {
-      const pwr = this.components.find(c => c.type === 'power_module');
-      if (pwr) {
-        pwr.togglePower();
-      } else {
-        // Add a power module if none exists
+    $('btnPowerSwitch').addEventListener('click', () => {
+      const sources = this.powerSources();
+      if (sources.length) {
+        const turnOn = !sources.some(s => s.isOn);
+        sources.forEach((s) => { s.isOn = turnOn; });
+      } else if (!this.isFree) {
         this.components.unshift(this.createPowerModule());
         this.onCircuitEdited();
       }
@@ -128,11 +240,9 @@ class App {
       this.runSimulation();
     });
 
-    // Voltage select
-    const selectVoltage = document.getElementById('selectVoltage');
-    selectVoltage.addEventListener('change', (e) => {
+    $('selectVoltage').addEventListener('change', (e) => {
       const val = parseFloat(e.target.value);
-      this.components.filter(c => c.type === 'power_module').forEach(pm => {
+      this.powerSources().forEach((pm) => {
         pm.voltageTop = val;
         pm.voltageBottom = val;
       });
@@ -141,73 +251,52 @@ class App {
       this.runSimulation();
     });
 
-    // Clear Board
-    document.getElementById('btnClearBoard').addEventListener('click', () => {
-      if (confirm('Deseja limpar todos os componentes da protoboard?')) {
-        this.components = [this.createPowerModule()];
-        this.selectedComponent = null;
-        this.wireStartPin = null;
-        this.onCircuitEdited();
-        this.updatePowerButtonUI();
-        this.updateInspectorUI();
-        this.runSimulation();
-      }
+    $('btnClearBoard').addEventListener('click', () => {
+      if (!confirm('Deseja remover todos os componentes?')) return;
+      this.components.forEach(c => this.fadeOut(c));
+      this.components = this.isFree ? [] : [this.createPowerModule()];
+      this.select(null);
+      this.wireStartPin = null;
+      if (this.isFree) this.fitView();
+      this.onCircuitEdited();
+      this.updatePowerButtonUI();
+      this.runSimulation();
     });
 
-    // Wire Color Picker
-    const swatches = document.querySelectorAll('.wire-color-swatch');
-    swatches.forEach(s => {
-      s.addEventListener('click', () => {
-        swatches.forEach(sw => sw.classList.remove('active'));
-        s.classList.add('active');
-        this.wireColor = s.getAttribute('data-color');
-        this.setTool('wire');
-      });
+    renderWireColors($('wireColorPicker'), (hex) => {
+      this.wireColor = hex;
+      this.setTool('wire');
     });
+    $('btnToolWire').addEventListener('click', () => this.setTool(this.activeTool === 'wire' ? null : 'wire'));
 
-    document.getElementById('btnToolWire').addEventListener('click', () => {
-      this.setTool(this.activeTool === 'wire' ? null : 'wire');
+    $('btnFlow').addEventListener('click', () => {
+      this.showFlow = !this.showFlow;
+      $('btnFlow').classList.toggle('btn-primary', this.showFlow);
+      $('btnFlow').setAttribute('aria-pressed', this.showFlow);
     });
+    $('btnZoomIn').addEventListener('click', () => this.adjustZoom(0.15));
+    $('btnZoomOut').addEventListener('click', () => this.adjustZoom(-0.15));
+    $('btnResetZoom').addEventListener('click', () => this.fitView());
+    $('btnRotateSelected').addEventListener('click', () => this.rotateSelected());
+    $('btnDeleteSelected').addEventListener('click', () => this.deleteSelected());
 
-    // Component Toolbox Items
-    document.querySelectorAll('.tool-item').forEach(item => {
-      item.addEventListener('click', () => {
-        const tool = item.getAttribute('data-tool');
-        const val = item.getAttribute('data-val');
-        const color = item.getAttribute('data-color');
-
-        this.setTool(tool, { val, color });
-      });
-    });
-
-    // Zoom and Canvas Buttons
-    document.getElementById('btnZoomIn').addEventListener('click', () => this.adjustZoom(0.15));
-    document.getElementById('btnZoomOut').addEventListener('click', () => this.adjustZoom(-0.15));
-    document.getElementById('btnResetZoom').addEventListener('click', () => this.initCanvasSize());
-
-    document.getElementById('btnRotateSelected').addEventListener('click', () => this.rotateSelected());
-    document.getElementById('btnDeleteSelected').addEventListener('click', () => this.deleteSelected());
-
-    // Multimeter button
-    document.getElementById('btnMultimeterMode').addEventListener('click', () => {
+    $('btnMultimeterMode').addEventListener('click', () => {
       this.setMultimeter(!this.multimeterActive);
       this.switchTab('tabMultimeter');
     });
-    document.getElementById('probeRedStatus').addEventListener('click', () => this.selectProbe('red'));
-    document.getElementById('probeBlackStatus').addEventListener('click', () => this.selectProbe('black'));
+    $('probeRedStatus').addEventListener('click', () => this.selectProbe('red'));
+    $('probeBlackStatus').addEventListener('click', () => this.selectProbe('black'));
 
-    // Tabs
-    document.querySelectorAll('.tab-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const tabId = btn.getAttribute('data-tab');
-        this.switchTab(tabId);
-      });
-    });
+    document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click', () => this.switchTab(btn.dataset.tab)));
+  }
+
+  powerSources() {
+    return this.components.filter(c => c.type === 'power_module' || c.type === 'battery');
   }
 
   createPowerModule() {
-    const pwr = new PowerModuleComponent();
-    const volts = parseFloat(document.getElementById('selectVoltage').value);
+    const pwr = createComponent('power_module');
+    const volts = parseFloat($('selectVoltage').value);
     pwr.voltageTop = volts;
     pwr.voltageBottom = volts;
     return pwr;
@@ -216,8 +305,8 @@ class App {
   setMultimeter(active) {
     if (active) this.setTool(null);
     this.multimeterActive = active;
-    document.getElementById('btnMultimeterMode').classList.toggle('btn-primary', active);
-    this.setHint(active ? '📟 Clique em um furo para a ponta vermelha. Botão direito (ou a ponta preta no painel) posiciona o COM.' : '');
+    $('btnMultimeterMode').classList.toggle('btn-primary', active);
+    this.setHint(active ? '📟 Clique em um ponto para a ponta vermelha. Botão direito (ou a ponta preta no painel) posiciona o COM.' : '');
   }
 
   selectProbe(probe) {
@@ -227,80 +316,99 @@ class App {
   }
 
   placeProbe(probe, pin) {
-    if (probe === 'red') this.probeRedPin = pin.id;
-    else this.probeBlackPin = pin.id;
+    if (probe === 'red') this.ws.probeRedPin = pin.id;
+    else this.ws.probeBlackPin = pin.id;
+    this.ws.particles.ring(pin.x, pin.y, probe === 'red' ? '#ef4444' : '#94a3b8');
     this.updateMultimeterUI();
   }
 
   switchTab(tabId) {
-    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-tab') === tabId));
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
     document.querySelectorAll('.tab-content').forEach(c => c.classList.toggle('active', c.id === tabId));
   }
 
   setHint(text) {
-    const hint = document.getElementById('floatingHint');
-    if (text) {
-      hint.style.display = 'flex';
-      hint.querySelector('span').textContent = text;
-    } else {
-      hint.style.display = 'none';
-    }
+    const hint = $('floatingHint');
+    hint.style.display = text ? 'flex' : 'none';
+    hint.querySelector('span').textContent = text;
   }
 
-  setTool(tool, extraProps = {}) {
+  setTool(tool, props = {}) {
     if (tool && this.multimeterActive) this.setMultimeter(false);
     this.activeTool = tool;
-    this.activeToolProps = extraProps;
+    this.activeToolProps = props;
     this.wireStartPin = null;
+    this.preview = null;
 
     document.querySelectorAll('.tool-item').forEach(i => i.classList.remove('active'));
-    document.getElementById('btnToolWire').classList.toggle('active', tool === 'wire');
+    $('btnToolWire').classList.toggle('active', tool === 'wire');
 
-    if (tool) {
-      this.setHint(`🔧 Modo Inserir: Clique no furo da protoboard onde deseja conectar o componente.`);
-    } else {
-      this.setHint('');
-    }
+    if (tool === 'wire') this.setHint('🧶 Clique no ponto inicial do fio e depois no final. Esc cancela.');
+    else if (tool) this.setHint(this.isFree
+      ? '🔧 Clique onde quer colocar. Sobre uma perna existente, a peça já entra ligada nela.'
+      : '🔧 Clique no furo da protoboard onde deseja conectar o componente.');
+    else this.setHint('');
+  }
+
+  select(comp) {
+    this.ws.selectedComponent = comp;
+    this.inspector.show(comp);
   }
 
   loadPresetCircuit(presetId) {
-    const preset = SAMPLE_CIRCUITS.find(c => c.id === presetId);
+    const preset = MODES[this.mode].circuits.find(c => c.id === presetId);
     if (!preset) return;
 
     this.components = preset.load();
-    this.selectedComponent = null;
+    this.ws.leaving = [];
     this.wireStartPin = null;
+    if (this.isFree) {
+      assignLabels(this.components);
+    } else {
+      // Keep the voltage the user chose
+      const volts = parseFloat($('selectVoltage').value);
+      this.powerSources().forEach((pm) => {
+        pm.voltageTop = volts;
+        pm.voltageBottom = volts;
+      });
+    }
+    // Parts drop in one after the other
+    this.components.forEach((c, i) => { c.anim.appear = -0.35 * i; });
+    this.ws.preset = preset;
+    this.ws.probeRedPin = null;
+    this.ws.probeBlackPin = null;
+    if (this.isFree) this.fitView();
+    this.ws.joints = this.currentJoints();
 
-    // Keep the voltage the user chose
-    const pwr = this.components.find(c => c.type === 'power_module');
-    const volts = parseFloat(document.getElementById('selectVoltage').value);
-    pwr.voltageTop = volts;
-    pwr.voltageBottom = volts;
-
-    this.preset = preset;
     this.updateGuideUI();
-    document.getElementById('selectCircuitPreset').value = presetId;
+    $('selectCircuitPreset').value = presetId;
     this.updatePowerButtonUI();
     this.runSimulation();
-    this.updateInspectorUI();
+    this.select(null);
   }
 
-  /** Call after any change to which components are on the board or where. */
+  /** Call after any change to which components exist or where they are. */
   onCircuitEdited() {
-    this.preset = null;
-    document.getElementById('selectCircuitPreset').value = '';
+    this.ws.preset = null;
+    $('selectCircuitPreset').value = '';
+    if (this.isFree) assignLabels(this.components);
     this.updateGuideUI();
   }
 
   updateGuideUI() {
-    document.getElementById('guideCircuitTitle').textContent = this.preset?.title ?? DEFAULT_GUIDE_TITLE;
-    document.getElementById('guideCircuitDesc').textContent = this.preset?.description ?? DEFAULT_GUIDE_DESC;
+    const conf = MODES[this.mode];
+    const { preset } = this.ws;
+    $('guideCircuitTitle').textContent = preset?.title ?? conf.guideTitle;
+    $('guideCircuitDesc').textContent = preset?.description ?? conf.guideDesc;
+    $('calcPanel').hidden = this.mode !== 'schematic';
 
-    const steps = buildAssemblySteps(this.breadboard, this.components, this.preset?.tip);
-    if (steps.length === 0) steps.push('Coloque componentes na protoboard ou escolha um exemplo no topo para gerar o passo a passo.');
-
-    const stepList = document.getElementById('guideStepList');
+    const stepList = $('guideStepList');
     stepList.innerHTML = '';
+    if (this.mode === 'schematic') return; // the calculations are filled by runSimulation
+
+    const build = this.mode === 'bench' ? buildBenchSteps : buildAssemblySteps;
+    const steps = build(this.surface, this.components, preset?.tip);
+    if (steps.length === 0) steps.push('Coloque componentes ou escolha um exemplo no topo para gerar o passo a passo.');
     steps.forEach((step, i) => {
       const div = document.createElement('div');
       div.className = 'step-item';
@@ -309,143 +417,141 @@ class App {
     });
   }
 
-  updatePowerButtonUI() {
-    const pwr = this.components.find(c => c.type === 'power_module');
-    const btn = document.getElementById('btnPowerSwitch');
-    const icon = document.getElementById('powerIcon');
-    const text = document.getElementById('powerText');
-
-    if (pwr && pwr.isOn) {
-      btn.className = 'btn power-switch-btn';
-      icon.textContent = '⚡';
-      text.textContent = `${pwr.voltageTop}V ATIVO`;
-    } else {
-      btn.className = 'btn power-switch-btn off';
-      icon.textContent = '🔌';
-      text.textContent = 'DESLIGADO';
-    }
+  updateCalculations() {
+    if (this.mode !== 'schematic') return;
+    const { table, equivalent } = buildCalculations(this.components);
+    $('calcRows').innerHTML = table.length
+      ? table.map(r => `<tr><th>${r.label}<small>${r.value}</small></th><td>${r.u}</td><td>${r.i}</td><td>${r.p}</td></tr>`).join('')
+      : '<tr><td colspan="4">Desenhe um circuito com fonte e resistores.</td></tr>';
+    $('calcEquivalent').innerHTML = equivalent ?? '';
   }
 
+  updatePowerButtonUI() {
+    const sources = this.powerSources();
+    const isOn = sources.some(s => s.isOn);
+    $('btnPowerSwitch').classList.toggle('off', !isOn);
+    $('powerIcon').textContent = isOn ? '⚡' : '🔌';
+    $('powerText').textContent = isOn ? (this.isFree ? 'LIGADO' : `${sources[0].voltageTop}V ATIVO`) : 'DESLIGADO';
+  }
+
+  // ----------------------------------------------------
+  // INPUT
+  // ----------------------------------------------------
   initEvents() {
-    window.addEventListener('resize', () => this.initCanvasSize());
+    window.addEventListener('resize', () => this.resizeCanvas());
 
     // Canvas pointer events (mouse, pen and touch)
-    this.canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
-    this.canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    this.canvas.addEventListener('pointerdown', e => this.onPointerDown(e));
+    this.canvas.addEventListener('pointermove', e => this.onPointerMove(e));
     this.canvas.addEventListener('pointerup', () => this.onPointerUp());
     this.canvas.addEventListener('pointercancel', () => this.onPointerUp());
-    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-    this.canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
+    this.canvas.addEventListener('pointerleave', () => { if (!this.gesture) this.hoveredPin = null; });
+    this.canvas.addEventListener('contextmenu', e => e.preventDefault());
+    this.canvas.addEventListener('wheel', e => this.onWheel(e), { passive: false });
 
-    // Keyboard Shortcuts
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (this.selectedComponent && !this.isEditingInput(e)) {
-          this.deleteSelected();
-        }
-      } else if (e.key === 'r' || e.key === 'R') {
-        if (this.selectedComponent && !this.isEditingInput(e)) {
-          this.rotateSelected();
-        }
-      } else if (e.key === 'Escape') {
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'Delete' || e.key === 'Backspace') this.deleteSelected();
+      else if (e.key === 'r' || e.key === 'R') this.rotateSelected();
+      else if (e.key === 'Escape') {
         this.setTool(null);
         this.setMultimeter(false);
       }
     });
   }
 
-  isEditingInput(e) {
-    return ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName);
-  }
-
   screenToWorld(clientX, clientY) {
     const rect = this.canvas.getBoundingClientRect();
-    const x = (clientX - rect.left - this.panX) / this.zoom;
-    const y = (clientY - rect.top - this.panY) / this.zoom;
-    return { x, y };
+    return {
+      x: (clientX - rect.left - this.ws.panX) / this.ws.zoom,
+      y: (clientY - rect.top - this.ws.panY) / this.ws.zoom
+    };
   }
 
   onPointerDown(e) {
     if (this.gesture) return; // ignore extra fingers/buttons
     const { x, y } = this.screenToWorld(e.clientX, e.clientY);
-    const pin = this.breadboard.findNearestPin(x, y, 16);
+    const pin = this.surface.findNearestPin(x, y, 16);
     this.canvas.setPointerCapture(e.pointerId);
     this.hoveredPin = pin;
-
-    // Audio Click FX
     this.audioEngine.playClick();
 
-    // 1. Multimeter Probe Placement (left = selected probe, right = black)
+    // 1. Multimeter (left = selected probe, right = black)
     if (this.multimeterActive && pin && e.button !== 1) {
       this.placeProbe(e.button === 2 ? 'black' : this.activeProbe, pin);
       return;
     }
 
-    // 2. Active Tool Insertion (Component or Wire)
+    // 2. Insert a component or wire
     if (this.activeTool && pin && e.button === 0) {
       this.handleToolPlacement(pin);
       return;
     }
 
-    const comp = e.button === 0 && !this.activeTool && !this.multimeterActive ? this.findComponentAt(x, y) : null;
+    const idle = e.button === 0 && !this.activeTool && !this.multimeterActive;
+    const comp = idle ? this.findComponentAt(x, y) : null;
+    const base = { startX: e.clientX, startY: e.clientY, dragging: false };
 
-    // 3. Empty area, or middle/right button: pan
+    // 3. Schematic: pulling from a terminal draws a wire
+    if (idle && this.mode === 'schematic') {
+      const terminal = this.findTerminalAt(x, y);
+      if (terminal) {
+        this.gesture = { ...base, type: 'wire', from: terminal.pin.id, comp: terminal.comp };
+        this.select(terminal.comp);
+        return;
+      }
+    }
+
+    // 4. Empty area, or middle/right button: pan
     if (!comp) {
       this.gesture = { type: 'pan', lastX: e.clientX, lastY: e.clientY };
-      if (e.button === 0 && !this.activeTool && !this.multimeterActive) {
-        this.selectedComponent = null;
-        this.updateInspectorUI();
-      }
+      if (idle) this.select(null);
       return;
     }
 
-    // 4. Component: select, and press the button / toggle the supply / start a possible drag
-    this.selectedComponent = comp;
+    // 5. Component: select, operate and start a possible drag
     if (comp.type === 'power_module') {
-      if (comp.isOnSwitch(this.breadboard, x, y)) {
+      if (comp.isOnSwitch(this.surface, x, y)) {
         comp.togglePower();
         this.updatePowerButtonUI();
         this.runSimulation();
       }
-      this.updateInspectorUI();
+      this.select(comp);
       return;
     }
-
     this.gesture = {
+      ...base,
       type: 'component',
       comp,
-      startX: e.clientX,
-      startY: e.clientY,
       startWorld: { x, y },
       originPinIds: comp.pins.map(p => p.pinId),
+      followers: this.isFree ? findFollowers(this.components, comp) : [],
       legIndex: this.findLegAt(comp, x, y),
-      dragging: false,
       wasPressed: comp.isPressed
     };
-    if (comp.type === 'button') {
+    if (comp.momentary) {
       comp.isPressed = true;
       this.runSimulation();
     }
-    this.updateInspectorUI();
+    this.select(comp);
   }
 
   onPointerMove(e) {
     const { x, y } = this.screenToWorld(e.clientX, e.clientY);
-    this.hoveredPin = this.breadboard.findNearestPin(x, y, 16);
+    this.hoveredPin = this.surface.findNearestPin(x, y, 16);
     const g = this.gesture;
 
     if (!g) {
-      if (!this.activeTool && !this.multimeterActive) {
-        this.canvas.style.cursor = this.findComponentAt(x, y) ? 'pointer' : 'grab';
-      } else {
-        this.canvas.style.cursor = 'crosshair';
-      }
+      const idle = !this.activeTool && !this.multimeterActive;
+      this.canvas.style.cursor = !idle ? 'crosshair'
+        : this.mode === 'schematic' && this.findTerminalAt(x, y) ? 'crosshair'
+        : this.findComponentAt(x, y) ? 'pointer' : 'grab';
       return;
     }
 
     if (g.type === 'pan') {
-      this.panX += e.clientX - g.lastX;
-      this.panY += e.clientY - g.lastY;
+      this.ws.panX += e.clientX - g.lastX;
+      this.ws.panY += e.clientY - g.lastY;
       g.lastX = e.clientX;
       g.lastY = e.clientY;
       return;
@@ -454,106 +560,64 @@ class App {
     if (!g.dragging) {
       if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < DRAG_THRESHOLD) return;
       g.dragging = true;
+      if (g.type === 'wire') return;
       this.canvas.style.cursor = 'grabbing';
-      if (g.comp.type === 'button') g.comp.isPressed = g.wasPressed;
+      g.comp.isDragging = true;
+      if (g.comp.momentary) g.comp.isPressed = g.wasPressed;
     }
+    if (g.type === 'wire') return; // the preview is drawn from hoveredPin
+
     // Only the drawing follows the drag; the circuit is simulated again on release,
-    // so passing over other holes can't burn anything
+    // so passing over other points can't burn anything
+    const dx = x - g.startWorld.x;
+    const dy = y - g.startWorld.y;
     if (g.legIndex >= 0) {
-      if (this.hoveredPin) moveLeg(this.components, g.comp, g.legIndex, this.hoveredPin.id);
+      if (!this.hoveredPin) return;
+      if (this.isFree) moveFreeLeg(g.comp, g.legIndex, this.hoveredPin.id);
+      else moveLeg(this.components, g.comp, g.legIndex, this.hoveredPin.id);
+    } else if (this.isFree) {
+      moveFree(this.surface, this.components, g.comp, g.originPinIds, g.followers, dx, dy);
     } else {
-      moveComponent(this.breadboard, this.components, g.comp, g.originPinIds, x - g.startWorld.x, y - g.startWorld.y);
+      moveComponent(this.surface, this.components, g.comp, g.originPinIds, dx, dy);
     }
   }
 
   onPointerUp() {
     const g = this.gesture;
     this.gesture = null;
-    if (g?.type !== 'component') return;
+    if (!g || g.type === 'pan') return;
 
-    if (g.comp.type === 'button') g.comp.isPressed = g.wasPressed;
-    if (g.comp.pins.some((p, i) => p.pinId !== g.originPinIds[i])) this.onCircuitEdited();
+    if (g.type === 'wire') {
+      if (g.dragging && this.hoveredPin) this.addWire(g.from, this.hoveredPin.id);
+      return;
+    }
+
+    g.comp.isDragging = false;
+    if (g.comp.momentary) g.comp.isPressed = g.wasPressed;
+    else if (g.comp.type === 'switch' && !g.dragging) g.comp.toggle();
+
+    if (g.comp.pins.some((p, i) => p.pinId !== g.originPinIds[i])) {
+      this.removeCollapsedWires();
+      this.onCircuitEdited();
+      this.audioEngine.playClick();
+    }
     this.runSimulation();
-    this.updateInspectorUI();
+    this.inspector.show(this.selectedComponent);
   }
 
   onWheel(e) {
     e.preventDefault();
-    const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
-    this.adjustZoom(zoomFactor - 1, e.clientX, e.clientY);
+    this.adjustZoom(e.deltaY < 0 ? 0.1 : -0.1, e.clientX, e.clientY);
   }
 
   adjustZoom(delta, clientX = null, clientY = null) {
-    const oldZoom = this.zoom;
-    this.zoom = Math.max(0.4, Math.min(2.5, this.zoom + delta));
-
-    if (clientX !== null && clientY !== null) {
-      const rect = this.canvas.getBoundingClientRect();
-      const mouseX = clientX - rect.left;
-      const mouseY = clientY - rect.top;
-      this.panX = mouseX - (mouseX - this.panX) * (this.zoom / oldZoom);
-      this.panY = mouseY - (mouseY - this.panY) * (this.zoom / oldZoom);
-    }
-  }
-
-  handleToolPlacement(pin) {
-    if (this.activeTool === 'wire') {
-      if (findOccupant(this.components, pin.id)) {
-        this.setHint(`⚠️ O furo ${this.breadboard.describePin(pin.id)} já está ocupado. Use outro da mesma coluna.`);
-      } else if (!this.wireStartPin) {
-        this.wireStartPin = pin.id;
-        this.setHint(`🧶 Ponta 1 em ${this.breadboard.describePin(pin.id)}. Clique no segundo furo para finalizar.`);
-      } else {
-        if (this.wireStartPin !== pin.id) {
-          const wire = new WireComponent(this.wireColor);
-          wire.pins[0].pinId = this.wireStartPin;
-          wire.pins[1].pinId = pin.id;
-          this.components.push(wire);
-          this.selectedComponent = wire;
-          this.wireStartPin = null;
-          this.onCircuitEdited();
-          this.runSimulation();
-          this.updateInspectorUI();
-          this.setHint(`✅ Fio Jumper conectado com sucesso!`);
-        }
-      }
-      return;
-    }
-
-    let comp;
-    if (this.activeTool === 'power_module') {
-      comp = this.createPowerModule();
-      this.components = this.components.filter(c => c.type !== 'power_module');
-    } else {
-      const plan = planPlacement(this.breadboard, this.components, this.activeTool, pin);
-      if (plan.error) {
-        this.setHint(`⚠️ ${plan.error}`);
-        return;
-      }
-      comp = this.createComponent(this.activeTool, this.activeToolProps);
-      plan.pinIds.forEach((id, i) => comp.setPinConnection(i, id));
-    }
-
-    this.components.push(comp);
-    this.selectedComponent = comp;
-    this.setTool(null);
-    this.onCircuitEdited();
-    this.updatePowerButtonUI();
-    this.runSimulation();
-    this.updateInspectorUI();
-  }
-
-  createComponent(type, { val, color } = {}) {
-    switch (type) {
-      case 'resistor': return new ResistorComponent(parseInt(val) || 220);
-      case 'led': return new LedComponent(color || 'red');
-      case 'button': return new PushButtonComponent();
-      case 'potentiometer': return new PotentiometerComponent(10000);
-      case 'ldr': return new LdrComponent();
-      case 'buzzer': return new BuzzerComponent();
-      case 'transistor_npn': return new TransistorNpnComponent();
-      default: throw new Error(`Componente desconhecido: ${type}`);
-    }
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX === null ? rect.width / 2 : clientX - rect.left;
+    const y = clientY === null ? rect.height / 2 : clientY - rect.top;
+    const old = this.ws.zoom;
+    this.ws.zoom = Math.max(0.4, Math.min(2.5, old + delta));
+    this.ws.panX = x - (x - this.ws.panX) * (this.ws.zoom / old);
+    this.ws.panY = y - (y - this.ws.panY) * (this.ws.zoom / old);
   }
 
   /** Closest component under the point; the one drawn on top wins ties. */
@@ -561,7 +625,7 @@ class App {
     let best = null;
     let bestDist = 12;
     for (const comp of this.components) {
-      const dist = comp.distanceTo(this.breadboard, x, y);
+      const dist = comp.distanceTo(this.surface, x, y);
       if (dist <= bestDist) {
         best = comp;
         bestDist = dist;
@@ -570,571 +634,394 @@ class App {
     return best;
   }
 
+  /** Terminal of a symbol (not of a wire) under the point. */
+  findTerminalAt(x, y) {
+    for (const comp of this.components) {
+      if (comp.type === 'wire') continue;
+      for (const { pinId } of comp.pins) {
+        const pin = this.surface.getPin(pinId);
+        if (Math.hypot(pin.x - x, pin.y - y) <= 9) return { comp, pin };
+      }
+    }
+    return null;
+  }
+
   /** Leg under the point that can be moved by itself, or -1 to move the whole component. */
   findLegAt(comp, x, y) {
-    if (!FLEXIBLE_TYPES.has(comp.type)) return -1;
+    const flexible = this.mode === 'schematic' ? comp.type === 'wire' : FLEXIBLE_TYPES.has(comp.type);
+    if (!flexible) return -1;
     // On short components the legs overlap the body, so only their outer part counts
-    const [a, b] = comp.pins.map(p => this.breadboard.getPin(p.pinId));
+    const [a, b] = comp.legs(this.surface);
     const reach = Math.min(9, Math.hypot(a.x - b.x, a.y - b.y) * 0.3);
     return [a, b].findIndex(p => Math.hypot(p.x - x, p.y - y) <= reach);
   }
 
-  rotateSelected() {
-    if (!this.selectedComponent) return;
-    flipComponent(this.selectedComponent);
-    this.onCircuitEdited();
-    this.runSimulation();
-    this.updateInspectorUI();
+  // ----------------------------------------------------
+  // EDITING
+  // ----------------------------------------------------
+  planTool(pin) {
+    return this.isFree
+      ? planFreePlacement(this.surface, this.components, this.activeTool, pin)
+      : planPlacement(this.surface, this.components, this.activeTool, pin);
   }
 
-  deleteSelected() {
-    if (!this.selectedComponent) return;
-    this.components = this.components.filter(c => c !== this.selectedComponent);
-    this.selectedComponent = null;
-    this.gesture = null;
-    this.onCircuitEdited();
-    this.updatePowerButtonUI();
-    this.runSimulation();
-    this.updateInspectorUI();
-  }
-
-  runSimulation() {
-    const result = this.simulator.step(this.components);
-
-    // Update telemetry
-    const pwr = this.components.find(c => c.type === 'power_module' && c.isOn);
-    const digits = result.totalCurrent < 100 ? 1 : 0;
-    const invalid = result.isShortCircuit ? '⚠️ curto' : null;
-    document.getElementById('statVoltage').textContent = `${(pwr?.voltageTop ?? 0).toFixed(1)} V`;
-    document.getElementById('statCurrent').textContent = invalid ?? `${result.totalCurrent.toFixed(digits)} mA`;
-    document.getElementById('statPower').textContent = invalid ?? `${result.totalPower.toFixed(digits)} mW`;
-    document.getElementById('statCount').textContent = this.components.length;
-
-    // Update status badge
-    const worst = ['danger', 'warn', 'info'].find(level => result.logs.some(l => l.level === level));
-    document.getElementById('statusBadge').className = `status-badge ${worst ?? ''}`;
-    document.getElementById('statusText').textContent =
-      result.isShortCircuit ? 'CURTO-CIRCUITO!'
-      : result.isOverload ? 'SOBRECARGA!'
-      : worst === 'danger' ? 'Componente queimado'
-      : worst === 'warn' ? 'Atenção'
-      : worst === 'info' ? 'Desligado'
-      : 'Circuito Normal';
-
-    // Update Logs
-    const logBox = document.getElementById('diagnosticLogs');
-    logBox.innerHTML = '';
-    const logs = result.logs.length > 0 ? result.logs : [{ level: 'info', text: '✅ Nenhum problema encontrado.' }];
-    logs.forEach(({ level, text }) => {
-      const div = document.createElement('div');
-      div.className = `log-item ${level}`;
-      div.textContent = text;
-      logBox.appendChild(div);
-    });
-
-    this.updateMultimeterUI();
-    this.refreshInspectorReadings();
-  }
-
-  updateMultimeterUI() {
-    const name = id => this.breadboard.describePin(id);
-    const red = document.getElementById('probeRedStatus');
-    const black = document.getElementById('probeBlackStatus');
-    red.textContent = `Ponta Vermelha (+): ${this.probeRedPin ? name(this.probeRedPin) : 'nenhuma'}`;
-    black.textContent = `Ponta Preta (COM): ${this.probeBlackPin ? name(this.probeBlackPin) : 'GND'}`;
-    red.classList.toggle('active', this.activeProbe === 'red');
-    black.classList.toggle('active', this.activeProbe === 'black');
-
-    const val = this.probeRedPin ? this.simulator.measureVoltage(this.probeRedPin, this.probeBlackPin) : 0;
-    document.getElementById('multimeterLcd').textContent = `${val.toFixed(3).replace('-0.000', '0.000')} V`;
-  }
-
-  /** Simulated values shown in the inspector, by data-reading name. */
-  getReadings(comp) {
-    switch (comp.type) {
-      case 'resistor':
-        return {
-          drop: `${comp.voltageDrop.toFixed(2)} V`,
-          current: mA(comp.current),
-          power: `${(comp.voltageDrop * comp.current * 1000).toFixed(0)} mW`
-        };
-      case 'led':
-        return {
-          state: comp.isBurnt ? '💥 QUEIMADO' : comp.brightness > 0 ? '💡 Aceso' : '⚪ Apagado',
-          current: mA(comp.current)
-        };
-      case 'potentiometer':
-        return {
-          ratio: `${Math.round(comp.ratio * 100)}%`,
-          r1: kOhm(comp.getEffectiveResistance1()),
-          r2: kOhm(comp.getEffectiveResistance2())
-        };
-      case 'ldr':
-        return { light: `${Math.round(comp.lightLevel * 100)}%`, r: kOhm(comp.getResistance()), current: mA(comp.current) };
-      case 'buzzer':
-        return { state: comp.isActive ? '🔔 Tocando' : '🔕 Silencioso', current: mA(comp.current) };
-      case 'transistor_npn':
-        return {
-          state: comp.isConducting ? '✅ Conduzindo' : '⛔ Cortado',
-          current: mA(comp.current),
-          base: `${(comp.baseCurrent * 1000).toFixed(3)} mA`
-        };
-      default:
-        return {};
-    }
-  }
-
-  /** Updates only the numbers, keeping the inputs (and their focus/drag) intact. */
-  refreshInspectorReadings() {
-    const comp = this.selectedComponent;
-    if (!comp) return;
-    document.getElementById('selectedCompTitle').textContent = comp.name;
-    const details = document.getElementById('selectedCompDetails');
-    for (const [name, value] of Object.entries(this.getReadings(comp))) {
-      const el = details.querySelector(`[data-reading="${name}"]`);
-      if (el) el.textContent = value;
-    }
-    const replace = document.getElementById('btnReplaceLed');
-    if (replace) replace.hidden = !comp.isBurnt;
-    const bands = document.getElementById('resistorBands');
-    if (bands) this.renderResistorBands(bands, comp.resistance);
-  }
-
-  renderResistorBands(container, resistance) {
-    container.innerHTML = getResistorBands(resistance)
-      .map(b => `<div class="color-band" style="background-color: ${b.color};" title="${b.name}"></div>`)
-      .join('');
-  }
-
-  updateInspectorUI() {
-    const comp = this.selectedComponent;
-    const title = document.getElementById('selectedCompTitle');
-    const badge = document.getElementById('selectedCompBadge');
-    const details = document.getElementById('selectedCompDetails');
-
-    if (!comp) {
-      title.textContent = 'Nenhum Selecionado';
-      badge.textContent = 'Clique no circuito';
-      details.innerHTML = 'Selecione qualquer resistor, LED, botão ou potenciômetro para ajustar seus parâmetros ou interagir.';
+  handleToolPlacement(pin) {
+    if (this.activeTool === 'wire') {
+      this.handleWireClick(pin);
       return;
     }
 
-    title.textContent = comp.name;
-    badge.textContent = comp.type.toUpperCase();
-
-    let html = '';
-
-    if (comp.type === 'resistor') {
-      html = `
-        <div class="prop-group">
-          <label class="prop-label">Resistência (Ohms):</label>
-          <input type="number" class="prop-input" id="propResistorVal" value="${comp.resistance}" min="1" step="10">
-        </div>
-        <div class="prop-group" style="margin-top: 8px;">
-          <label class="prop-label">Código de Cores (4 faixas):</label>
-          <div class="resistor-band-preview" id="resistorBands"></div>
-        </div>
-        <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">
-          Queda de Tensão: <b data-reading="drop"></b><br>
-          Corrente: <b data-reading="current"></b><br>
-          Potência: <b data-reading="power"></b> (Máx: 250 mW)
-        </div>
-      `;
-    } else if (comp.type === 'led') {
-      html = `
-        <div class="prop-group">
-          <label class="prop-label">Cor do LED:</label>
-          <select class="prop-input" id="propLedColor">
-            ${Object.keys(LED_COLORS).map(k => `<option value="${k}" ${k === comp.color ? 'selected' : ''}>${LED_COLORS[k].name}</option>`).join('')}
-          </select>
-        </div>
-        <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">
-          Estado: <b data-reading="state"></b><br>
-          Corrente: <b data-reading="current"></b> (Máx: 30 mA)
-        </div>
-        <button class="btn btn-primary" id="btnReplaceLed" style="width: 100%; margin-top: 8px; justify-content: center;" hidden>🔧 Trocar LED queimado</button>
-      `;
-    } else if (comp.type === 'potentiometer') {
-      html = `
-        <div class="prop-group">
-          <label class="prop-label">Giro do Potenciômetro (<span data-reading="ratio"></span>):</label>
-          <div class="slider-group">
-            <input type="range" class="slider" id="propPotRatio" min="0" max="1" step="0.01" value="${comp.ratio}">
-          </div>
-        </div>
-        <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">
-          R1 (T1-Wiper): <b data-reading="r1"></b><br>
-          R2 (Wiper-T2): <b data-reading="r2"></b>
-        </div>
-      `;
-    } else if (comp.type === 'ldr') {
-      html = `
-        <div class="prop-group">
-          <label class="prop-label">Luz Ambiente (<span data-reading="light"></span>):</label>
-          <div class="slider-group">
-            <input type="range" class="slider" id="propLdrLight" min="0" max="1" step="0.01" value="${comp.lightLevel}">
-          </div>
-        </div>
-        <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">
-          Resistência Atual: <b data-reading="r"></b><br>
-          Corrente: <b data-reading="current"></b>
-        </div>
-      `;
-    } else if (comp.type === 'button') {
-      html = `
-        <button class="btn btn-primary" id="btnInspectPress" style="width: 100%; justify-content: center;">
-          ${comp.isPressed ? '🔓 Soltar Botão' : '🔒 Travar Pressionado'}
-        </button>
-        <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">Na protoboard, o botão só conduz enquanto você o mantém pressionado.</div>
-      `;
-    } else if (comp.type === 'buzzer') {
-      html = `
-        <div style="font-size: 11px; color: var(--text-muted);">
-          Estado: <b data-reading="state"></b><br>
-          Corrente: <b data-reading="current"></b>
-        </div>
-      `;
-    } else if (comp.type === 'transistor_npn') {
-      html = `
-        <div style="font-size: 11px; color: var(--text-muted);">
-          Estado: <b data-reading="state"></b><br>
-          Corrente de coletor: <b data-reading="current"></b><br>
-          Corrente de base: <b data-reading="base"></b>
-        </div>
-      `;
+    let comp;
+    if (this.activeTool === 'power_module') {
+      comp = this.createPowerModule();
+      this.components = this.components.filter(c => c.type !== 'power_module');
+    } else {
+      const plan = this.planTool(pin);
+      if (plan.error) {
+        this.setHint(`⚠️ ${plan.error}`);
+        return;
+      }
+      comp = createComponent(this.activeTool, this.activeToolProps);
+      plan.pinIds.forEach((id, i) => comp.setPinConnection(i, id));
     }
 
-    // Pin connections list
-    html += `
-      <div style="margin-top: 12px; border-top: 1px solid var(--border-color); padding-top: 8px;">
-        <span class="prop-label">Conexões nos Furos:</span>
-        <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #38bdf8; margin-top: 4px;">
-          ${comp.pins.map(p => `${p.name}: <b>${this.breadboard.describePin(p.pinId)}</b>`).join('<br>')}
-        </div>
-      </div>
-    `;
-
-    details.innerHTML = html;
-    this.refreshInspectorReadings();
-
-    // Attach Inspector Event Handlers
-    const resInput = document.getElementById('propResistorVal');
-    if (resInput) {
-      // 'change', not 'input': typing 4700 would go through 4Ω and burn the LED
-      resInput.addEventListener('change', (e) => {
-        const ohms = parseFloat(e.target.value);
-        if (ohms >= 1) comp.setResistance(ohms);
-        e.target.value = comp.resistance;
-        this.onCircuitEdited();
-        this.runSimulation();
-      });
-    }
-
-    const ledSelect = document.getElementById('propLedColor');
-    if (ledSelect) {
-      ledSelect.addEventListener('change', (e) => {
-        comp.setColor(e.target.value);
-        this.onCircuitEdited();
-        this.runSimulation();
-      });
-    }
-
-    document.getElementById('btnReplaceLed')?.addEventListener('click', () => {
-      comp.isBurnt = false;
-      this.runSimulation();
-    });
-
-    const potSlider = document.getElementById('propPotRatio');
-    if (potSlider) {
-      potSlider.addEventListener('input', (e) => {
-        comp.setRatio(parseFloat(e.target.value));
-        this.runSimulation();
-      });
-    }
-
-    const ldrSlider = document.getElementById('propLdrLight');
-    if (ldrSlider) {
-      ldrSlider.addEventListener('input', (e) => {
-        comp.setLightLevel(parseFloat(e.target.value));
-        this.runSimulation();
-      });
-    }
-
-    const btnPress = document.getElementById('btnInspectPress');
-    if (btnPress) {
-      btnPress.addEventListener('click', () => {
-        comp.toggle();
-        this.runSimulation();
-        this.updateInspectorUI();
-      });
-    }
+    this.components.push(comp);
+    this.setTool(null);
+    this.onCircuitEdited();
+    this.updatePowerButtonUI();
+    this.runSimulation();
+    this.select(comp);
   }
 
-  // --- RENDER LOOP ---
-  loop() {
-    this.draw();
+  handleWireClick(pin) {
+    if (!this.isFree && findOccupant(this.components, pin.id)) {
+      this.setHint(`⚠️ O furo ${this.surface.describePin(pin.id)} já está ocupado. Use outro da mesma coluna.`);
+      return;
+    }
+    if (!this.wireStartPin) {
+      this.wireStartPin = pin.id;
+      this.setHint(this.isFree
+        ? '🧶 Clique no próximo ponto. Em uma área vazia o fio continua; em um terminal ou fio, termina.'
+        : `🧶 Ponta 1 em ${this.surface.describePin(pin.id)}. Clique no segundo furo para finalizar.`);
+      return;
+    }
+    if (this.wireStartPin === pin.id) return;
+
+    const lands = this.surface.probePoint(pin.id, this.components) !== pin.id || findOccupant(this.components, pin.id);
+    this.addWire(this.wireStartPin, pin.id);
+    // On paper, a wire that ends nowhere keeps going from there
+    this.wireStartPin = this.mode === 'schematic' && !lands ? pin.id : null;
+    if (!this.wireStartPin) this.setHint('✅ Fio conectado! Clique para começar outro, ou Esc para sair.');
+  }
+
+  addWire(fromId, toId) {
+    if (fromId === toId) return;
+    const wire = new WireComponent(this.wireColor);
+    wire.setPinConnection(0, fromId);
+    wire.setPinConnection(1, toId);
+    if (this.mode === 'schematic') wire.bend = chooseBend(this.surface, this.components, fromId, toId);
+    this.components.push(wire);
+    this.onCircuitEdited();
+    this.runSimulation();
+    this.select(wire);
+  }
+
+  removeCollapsedWires() {
+    this.components = this.components.filter(c => c.type !== 'wire' || c.pins[0].pinId !== c.pins[1].pinId);
+    if (!this.components.includes(this.selectedComponent)) this.select(null);
+  }
+
+  rotateSelected() {
+    const comp = this.selectedComponent;
+    if (!comp || this.gesture) return;
+    if (this.isFree) {
+      if (!rotateFree(this.surface, this.components, comp)) return;
+      this.removeCollapsedWires();
+    } else {
+      flipComponent(comp);
+    }
+    this.onCircuitEdited();
+    this.runSimulation();
+    this.inspector.show(this.selectedComponent);
+  }
+
+  deleteSelected() {
+    const comp = this.selectedComponent;
+    if (!comp) return;
+    this.gesture = null;
+    this.fadeOut(comp);
+    this.components = this.components.filter(c => c !== comp);
+    this.select(null);
+    this.onCircuitEdited();
+    this.updatePowerButtonUI();
+    this.runSimulation();
+  }
+
+  fadeOut(comp) {
+    comp.isDragging = false;
+    this.ws.leaving.push({ comp, t: 0 });
+  }
+
+  // ----------------------------------------------------
+  // SIMULATION
+  // ----------------------------------------------------
+  currentJoints() {
+    if (!this.isFree) return new Set();
+    return new Set(this.surface.getJunctions(this.components).filter(j => j.count > 1).map(j => j.pin.id));
+  }
+
+  runSimulation() {
+    const { ws, components } = this;
+    this.surface.prepare(components);
+    const burntBefore = new Set(components.filter(c => c.isBurnt));
+    const result = ws.simulator.step(components);
+    ws.result = result;
+
+    for (const c of components) {
+      if (!c.isBurnt || burntBefore.has(c)) continue;
+      const { x, y } = c.center(this.surface);
+      ws.particles.burn(x, y);
+      c.smokeUntil = performance.now() + 3500;
+    }
+    // Pulse on the points that have just been joined
+    const joints = this.currentJoints();
+    for (const id of joints) {
+      if (ws.joints.has(id)) continue;
+      const { x, y } = this.surface.getPin(id);
+      ws.particles.ring(x, y);
+    }
+    ws.joints = joints;
+
+    this.updateTelemetry(result);
+    this.updateCalculations();
+    this.updateMultimeterUI();
+    this.inspector.refresh();
+  }
+
+  updateTelemetry(result) {
+    const on = this.powerSources().filter(s => s.isOn);
+    const digits = result.totalCurrent < 100 ? 1 : 0;
+    const short = result.isShortCircuit ? '⚠️ curto' : null;
+    $('statVoltage').textContent = on.length > 1 ? `${on.length} fontes` : `${(on[0]?.voltageTop ?? on[0]?.voltage ?? 0).toFixed(1)} V`;
+    $('statCurrentLabel').textContent = on.length > 1 ? 'Maior Corrente' : 'Corrente Total';
+    $('statCurrent').textContent = short ?? `${result.totalCurrent.toFixed(digits)} mA`;
+    $('statPower').textContent = short ?? `${result.totalPower.toFixed(digits)} mW`;
+    $('statCount').textContent = this.components.length;
+
+    const has = level => result.logs.some(l => l.level === level);
+    const [text, style] =
+      result.status === 'short' ? ['CURTO-CIRCUITO!', 'danger']
+      : result.status === 'overload' ? ['SOBRECARGA!', 'danger']
+      : has('danger') ? ['Componente queimado', 'danger']
+      : has('warn') ? ['Atenção', 'warn']
+      : result.status === 'off' ? ['Desligado', 'info']
+      : result.status === 'open' ? ['Circuito aberto', 'info']
+      : ['Circuito Normal', ''];
+    $('statusBadge').className = `status-badge ${style}`;
+    $('statusText').textContent = text;
+
+    const logBox = $('diagnosticLogs');
+    logBox.innerHTML = '';
+    const logs = result.logs.length > 0 ? result.logs : [{ level: 'info', text: '✅ Nenhum problema encontrado.' }];
+    logs.forEach(({ level, text: message }) => {
+      const div = document.createElement('div');
+      div.className = `log-item ${level}`;
+      div.textContent = message;
+      logBox.appendChild(div);
+    });
+  }
+
+  updateMultimeterUI() {
+    const { probeRedPin, probeBlackPin, simulator } = this.ws;
+    const name = (id) => {
+      if (!this.isFree) return this.surface.describePin(id);
+      const comp = findOccupant(this.components, id);
+      return comp ? `${comp.label ?? 'fio'} (${comp.pins.find(p => p.pinId === id).name})` : 'ponto do circuito';
+    };
+    const red = $('probeRedStatus');
+    const black = $('probeBlackStatus');
+    red.textContent = `Ponta Vermelha (+): ${probeRedPin ? name(probeRedPin) : 'nenhuma'}`;
+    black.textContent = `Ponta Preta (COM): ${probeBlackPin ? name(probeBlackPin) : this.isFree ? 'negativo da fonte' : 'GND'}`;
+    red.classList.toggle('active', this.activeProbe === 'red');
+    black.classList.toggle('active', this.activeProbe === 'black');
+
+    const val = probeRedPin ? simulator.measureVoltage(probeRedPin, probeBlackPin) : 0;
+    $('multimeterLcd').textContent = `${val.toFixed(3).replace('-0.000', '0.000')} V`;
+  }
+
+  // ----------------------------------------------------
+  // RENDER LOOP
+  // ----------------------------------------------------
+  loop(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - this.lastFrame) / 1000)); // a background tab must not jump ahead
+    this.lastFrame = now;
+    this.animate(dt, now);
+    this.draw(dt);
     requestAnimationFrame(this.loop);
   }
 
-  draw() {
-    const width = this.canvas.width / (window.devicePixelRatio || 1);
-    const height = this.canvas.height / (window.devicePixelRatio || 1);
+  animate(dt, now) {
+    const { ws } = this;
+    ws.components.forEach(c => c.animate(dt, this.surface));
+    ws.leaving.forEach((l) => { l.t += dt / LEAVE_TIME; });
+    ws.leaving = ws.leaving.filter(l => l.t < 1);
 
-    this.ctx.save();
-    this.ctx.clearRect(0, 0, width, height);
+    // Continuous effects, with probability proportional to the frame time
+    const chance = rate => Math.random() < rate * dt;
+    for (const c of ws.components) {
+      if (c.isBurnt && c.smokeUntil > now && chance(9)) {
+        const { x, y } = c.center(this.surface);
+        ws.particles.smoke(x, y);
+      } else if (c.isShorted) {
+        const { x, y } = c.center(this.surface);
+        if (chance(14)) ws.particles.sparks(x, y, 3);
+        if (chance(5)) ws.particles.smoke(x, y);
+      } else if (c.type === 'resistor' && this.mode !== 'schematic' && c.anim.heat > 1 && chance(4)) {
+        const { x, y } = c.center(this.surface);
+        ws.particles.smoke(x, y);
+      }
+    }
+    ws.particles.update(dt);
+  }
 
-    // Apply Pan & Zoom
-    this.ctx.translate(this.panX, this.panY);
-    this.ctx.scale(this.zoom, this.zoom);
+  draw(dt) {
+    const { ctx, ws, surface } = this;
+    const conf = MODES[this.mode];
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, this.viewWidth, this.viewHeight);
+    ctx.translate(ws.panX, ws.panY);
+    ctx.scale(ws.zoom, ws.zoom);
 
-    // 1. Draw Breadboard MB-102 Base Body
-    this.drawBreadboardBody();
-
-    // 2. Draw Highlighted Pin/Group on Hover
-    if (this.hoveredPin) {
-      this.drawPinHighlight(this.hoveredPin);
+    const visible = { x: -ws.panX / ws.zoom, y: -ws.panY / ws.zoom, w: this.viewWidth / ws.zoom, h: this.viewHeight / ws.zoom };
+    surface.drawBackground(ctx, visible, ws.zoom * this.dpr);
+    if (this.hoveredPin && (!this.isFree || this.activeTool || this.multimeterActive || this.gesture?.type === 'wire')) {
+      surface.drawHighlight(ctx, this.hoveredPin);
     }
 
-    // 3. Draw All Holes / Pins
-    this.drawBreadboardHoles();
+    // The part being dragged goes on top
+    const ordered = [...ws.components].sort((a, b) => Boolean(a.isDragging) - Boolean(b.isDragging));
+    ordered.forEach((comp) => {
+      if (comp.anim.appear > 0) surface.drawComponent(ctx, comp, comp === ws.selectedComponent);
+    });
+    surface.drawJunctions(ctx, ws.components.filter(c => c.anim.appear > 0.5));
 
-    // 4. Draw Components
-    this.components.forEach(comp => {
-      const isSel = (comp === this.selectedComponent);
-      comp.draw(this.ctx, this.breadboard, isSel);
+    ws.leaving.forEach(({ comp, t }) => {
+      ctx.save();
+      const c = comp.center(surface);
+      ctx.globalAlpha = 1 - t;
+      ctx.translate(c.x, c.y);
+      ctx.scale(1 - 0.4 * t, 1 - 0.4 * t);
+      ctx.translate(-c.x, -c.y);
+      surface.drawComponent(ctx, comp, false);
+      ctx.restore();
     });
 
-    // 5. Draw Active Wire Preview
-    if (this.activeTool === 'wire' && this.wireStartPin && this.hoveredPin) {
-      const p1 = this.breadboard.getPin(this.wireStartPin);
-      const p2 = this.hoveredPin;
-      if (p1 && p2) {
-        this.ctx.save();
-        this.ctx.strokeStyle = this.wireColor;
-        this.ctx.lineWidth = 3;
-        this.ctx.setLineDash([5, 5]);
-        this.ctx.beginPath();
-        this.ctx.moveTo(p1.x, p1.y);
-        this.ctx.lineTo(p2.x, p2.y);
-        this.ctx.stroke();
-        this.ctx.restore();
-      }
-    }
-
-    // 6. Draw Multimeter Probes
-    if (this.multimeterActive) {
-      this.drawMultimeterProbes();
-    }
-
-    if (this.hoveredPin) this.drawPinTooltip(this.hoveredPin);
-
-    this.ctx.restore();
+    if (this.showFlow && !this.gesture?.dragging) this.drawFlow(ctx, dt, conf.flowColor);
+    this.drawPreview(ctx);
+    if (this.multimeterActive) this.drawProbes(ctx);
+    ws.particles.draw(ctx);
+    if (this.hoveredPin) this.drawTooltip(ctx, this.hoveredPin);
   }
 
-  drawBreadboardBody() {
-    const dim = this.breadboard.getDimensions();
-    const x = 0;
-    const y = 0;
-    const w = dim.width;
-    const h = dim.height;
-
-    // Outer plastic body with rounded corners
-    this.ctx.save();
-    this.ctx.fillStyle = '#f8fafc'; // Clean white/ivory breadboard plastic
-    this.ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
-    this.ctx.shadowBlur = 25;
-    this.ctx.beginPath();
-    this.ctx.roundRect(x, y, w, h, 14);
-    this.ctx.fill();
-    this.ctx.shadowBlur = 0;
-
-    // Border groove
-    this.ctx.strokeStyle = '#cbd5e1';
-    this.ctx.lineWidth = 2;
-    this.ctx.stroke();
-
-    // Central trough / divider (between E and F)
-    const upperY = this.breadboard.margin.top + 2 * this.breadboard.pitch + this.breadboard.powerRailOffset + 4 * this.breadboard.pitch;
-    const dividerY = upperY + 9;
-    this.ctx.fillStyle = '#cbd5e1';
-    this.ctx.fillRect(this.breadboard.margin.left - 15, dividerY, (this.breadboard.cols - 1) * this.breadboard.pitch + 30, 4);
-
-    // Power Rail Lines (Red for +, Blue for -)
-    const topMinusY = this.breadboard.margin.top;
-    const topPlusY = this.breadboard.margin.top + this.breadboard.pitch;
-    const botPlusY = this.breadboard.getPin('BP_PLUS_3').y;
-    const botMinusY = this.breadboard.getPin('BP_MINUS_3').y;
-
-    const railStartX = this.breadboard.margin.left - 10;
-    const railEndX = this.breadboard.margin.left + (this.breadboard.cols - 1) * this.breadboard.pitch + 10;
-
-    this.ctx.lineWidth = 1.8;
-
-    // Top Rails
-    this.ctx.strokeStyle = '#3b82f6'; // Top Blue -
-    this.ctx.beginPath();
-    this.ctx.moveTo(railStartX, topMinusY);
-    this.ctx.lineTo(railEndX, topMinusY);
-    this.ctx.stroke();
-
-    this.ctx.strokeStyle = '#ef4444'; // Top Red +
-    this.ctx.beginPath();
-    this.ctx.moveTo(railStartX, topPlusY);
-    this.ctx.lineTo(railEndX, topPlusY);
-    this.ctx.stroke();
-
-    // Bottom Rails
-    this.ctx.strokeStyle = '#ef4444'; // Bottom Red +
-    this.ctx.beginPath();
-    this.ctx.moveTo(railStartX, botPlusY);
-    this.ctx.lineTo(railEndX, botPlusY);
-    this.ctx.stroke();
-
-    this.ctx.strokeStyle = '#3b82f6'; // Bottom Blue -
-    this.ctx.beginPath();
-    this.ctx.moveTo(railStartX, botMinusY);
-    this.ctx.lineTo(railEndX, botMinusY);
-    this.ctx.stroke();
-
-    // Column Numbers (1, 5, 10, 15... 60, 63)
-    this.ctx.fillStyle = '#64748b';
-    this.ctx.font = 'bold 9px monospace';
-    this.ctx.textAlign = 'center';
-
-    for (let c = 1; c <= this.breadboard.cols; c++) {
-      if (c === 1 || c % 5 === 0 || c === 63) {
-        const pin = this.breadboard.getPin(`a${c}`);
-        if (pin) {
-          this.ctx.fillText(c.toString(), pin.x, pin.y - 12);
-          const pinJ = this.breadboard.getPin(`j${c}`);
-          if (pinJ) {
-            this.ctx.fillText(c.toString(), pinJ.x, pinJ.y + 18);
-          }
-        }
-      }
-    }
-
-    // Row Letters (a,b,c,d,e,f,g,h,i,j)
-    const rows = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
-    rows.forEach(r => {
-      const pinLeft = this.breadboard.getPin(`${r}1`);
-      const pinRight = this.breadboard.getPin(`${r}63`);
-      if (pinLeft && pinRight) {
-        this.ctx.fillText(r.toUpperCase(), pinLeft.x - 22, pinLeft.y + 3);
-        this.ctx.fillText(r.toUpperCase(), pinRight.x + 22, pinRight.y + 3);
-      }
-    });
-
-    // Branding Silk
-    this.ctx.fillStyle = '#475569';
-    this.ctx.font = 'bold 12px sans-serif';
-    this.ctx.fillText('MB-102 Solderless Breadboard (830 Holes)', w / 2, h - 12);
-
-    this.ctx.restore();
+  drawFlow(ctx, dt, color) {
+    const settled = this.ws.components.filter(c => c.anim.appear > 0.9);
+    const flows = settled
+      .filter(c => c.type !== 'ammeter' && c.type !== 'voltmeter') // dots would hide the display
+      .flatMap(c => c.getFlows(this.surface).map((f, i) => ({ ...f, key: `${c.id}:${i}` })));
+    if (settled.length === this.ws.components.length) flows.push(...(this.ws.result?.stripFlows ?? []));
+    this.ws.flow.draw(ctx, flows, dt, color);
   }
 
-  drawBreadboardHoles() {
-    this.ctx.save();
+  /** Translucent part or wire where it would be placed. */
+  drawPreview(ctx) {
+    const pin = this.hoveredPin;
+    if (!pin) return;
 
-    for (const pin of this.breadboard.pins.values()) {
-      // Outer square hole border
-      this.ctx.fillStyle = '#e2e8f0';
-      this.ctx.fillRect(pin.x - 4, pin.y - 4, 8, 8);
-
-      // Inner contact clip hole
-      this.ctx.fillStyle = '#0f172a';
-      this.ctx.fillRect(pin.x - 2, pin.y - 2, 4, 4);
+    const wireFrom = this.gesture?.type === 'wire' && this.gesture.dragging ? this.gesture.from
+      : this.activeTool === 'wire' ? this.wireStartPin : null;
+    if (wireFrom) {
+      if (wireFrom === pin.id) return;
+      const wire = new WireComponent(this.wireColor);
+      wire.setPinConnection(0, wireFrom);
+      wire.setPinConnection(1, pin.id);
+      if (this.mode === 'schematic') wire.bend = chooseBend(this.surface, this.components, wireFrom, pin.id);
+      ctx.save();
+      ctx.globalAlpha = 0.55;
+      this.surface.drawComponent(ctx, wire, false);
+      ctx.restore();
+      return;
     }
 
-    this.ctx.restore();
+    if (!this.activeTool || this.activeTool === 'wire' || this.activeTool === 'power_module') return;
+    const plan = this.planTool(pin);
+    if (plan.error) return;
+    if (!this.preview) this.preview = createComponent(this.activeTool, this.activeToolProps);
+    plan.pinIds.forEach((id, i) => this.preview.setPinConnection(i, id));
+    this.preview.animate(1 / 60, this.surface);
+    this.preview.anim.appear = 1;
+    ctx.save();
+    ctx.globalAlpha = 0.5;
+    this.surface.drawComponent(ctx, this.preview, false);
+    ctx.restore();
   }
 
-  drawPinHighlight(pin) {
-    this.ctx.save();
-    
-    // Highlight all pins in the same electrical node/group!
-    const groupPins = this.breadboard.getGroupPins(pin.group);
-    
-    this.ctx.fillStyle = 'rgba(6, 182, 212, 0.35)';
-    this.ctx.strokeStyle = '#06b6d4';
-    this.ctx.lineWidth = 1.5;
-
-    for (const pinId of groupPins) {
-      const p = this.breadboard.getPin(pinId);
-      if (p) {
-        this.ctx.beginPath();
-        this.ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
-        this.ctx.fill();
-        this.ctx.stroke();
-      }
-    }
-
-    this.ctx.restore();
+  drawTooltip(ctx, pin) {
+    const text = this.surface.getTooltip(pin);
+    if (!text) return;
+    ctx.save();
+    ctx.fillStyle = '#0f172a';
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(pin.x - 28, pin.y - 32, 56, 18, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 10px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(text, pin.x, pin.y - 20);
+    ctx.restore();
   }
 
-  drawPinTooltip(pin) {
-    this.ctx.save();
-    const text = pin.type === 'terminal' ? pin.id.toUpperCase() : `${pin.label} col ${pin.col}`;
-    this.ctx.fillStyle = '#0f172a';
-    this.ctx.strokeStyle = '#38bdf8';
-    this.ctx.lineWidth = 1;
-    this.ctx.beginPath();
-    this.ctx.roundRect(pin.x - 28, pin.y - 32, 56, 18, 4);
-    this.ctx.fill();
-    this.ctx.stroke();
-
-    this.ctx.fillStyle = '#ffffff';
-    this.ctx.font = 'bold 10px monospace';
-    this.ctx.textAlign = 'center';
-    this.ctx.fillText(text, pin.x, pin.y - 20);
-
-    this.ctx.restore();
-  }
-
-  drawMultimeterProbes() {
-    this.ctx.save();
-
-    if (this.probeRedPin) {
-      const p = this.breadboard.getPin(this.probeRedPin);
-      if (p) {
-        this.ctx.fillStyle = '#ef4444';
-        this.ctx.beginPath();
-        this.ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
-        this.ctx.fill();
-        this.ctx.strokeStyle = '#fff';
-        this.ctx.lineWidth = 2;
-        this.ctx.stroke();
-
-        this.ctx.fillStyle = '#fff';
-        this.ctx.font = 'bold 10px sans-serif';
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('+', p.x, p.y + 3.5);
-      }
+  drawProbes(ctx) {
+    const probes = [
+      [this.ws.probeRedPin, '+', '#ef4444', '#ffffff'],
+      [this.ws.probeBlackPin, '−', '#18181b', '#94a3b8']
+    ];
+    for (const [pinId, sign, fill, stroke] of probes) {
+      if (!pinId) continue;
+      const { x, y } = this.surface.getPin(pinId);
+      ctx.save();
+      // Probe handle, touching the point with its tip
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + 10, y - 14);
+      ctx.stroke();
+      ctx.strokeStyle = fill;
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(x + 12, y - 17);
+      ctx.lineTo(x + 30, y - 42);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x, y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(sign, x, y + 0.5);
+      ctx.restore();
     }
-
-    if (this.probeBlackPin) {
-      const p = this.breadboard.getPin(this.probeBlackPin);
-      if (p) {
-        this.ctx.fillStyle = '#18181b';
-        this.ctx.beginPath();
-        this.ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
-        this.ctx.fill();
-        this.ctx.strokeStyle = '#94a3b8';
-        this.ctx.lineWidth = 2;
-        this.ctx.stroke();
-
-        this.ctx.fillStyle = '#fff';
-        this.ctx.font = 'bold 10px sans-serif';
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('-', p.x, p.y + 3.5);
-      }
-    }
-
-    this.ctx.restore();
   }
 }
 
-// Instantiate and attach to window
-window.addEventListener('DOMContentLoaded', () => {
-  window.app = new App();
-});
+// Modules run after the document is parsed
+window.app = new App();
