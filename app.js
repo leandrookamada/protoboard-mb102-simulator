@@ -16,9 +16,25 @@ import {
   TransistorNpnComponent,
   WireComponent,
   LED_COLORS,
-  getResistorColorBands
+  getResistorBands
 } from './engine/components.js';
 import { SAMPLE_CIRCUITS } from './engine/circuits.js';
+import { buildAssemblySteps } from './engine/guide.js';
+import {
+  FLEXIBLE_TYPES,
+  findOccupant,
+  flipComponent,
+  moveComponent,
+  moveLeg,
+  planPlacement
+} from './engine/placement.js';
+
+const DRAG_THRESHOLD = 6; // screen pixels before a press becomes a drag
+const DEFAULT_GUIDE_TITLE = 'Montagem na Protoboard Real';
+const DEFAULT_GUIDE_DESC = 'Passo a passo do circuito que está na tela, nos mesmos furos da sua protoboard física MB-102.';
+
+const mA = amps => `${(amps * 1000).toFixed(1)} mA`;
+const kOhm = ohms => `${(ohms / 1000).toFixed(2)} kΩ`;
 
 class App {
   constructor() {
@@ -31,6 +47,7 @@ class App {
     this.simulator = new CircuitSimulator(this.breadboard, this.audioEngine);
 
     this.components = [];
+    this.preset = null; // example currently on the board, until the user edits it
     this.selectedComponent = null;
     this.activeTool = null; // 'wire', 'resistor', 'led', etc.
     this.wireColor = '#ef4444';
@@ -39,19 +56,17 @@ class App {
     // Multimeter State
     this.multimeterActive = false;
     this.probeRedPin = null;
-    this.probeBlackPin = null;
+    this.probeBlackPin = null; // null = GND
+    this.activeProbe = 'red';
 
     // Viewport Transform (Zoom & Pan)
     this.zoom = 1.0;
     this.panX = 0;
     this.panY = 0;
-    this.isPanning = false;
-    this.lastMouseX = 0;
-    this.lastMouseY = 0;
 
     // Interaction State
     this.hoveredPin = null;
-    this.hoveredComponent = null;
+    this.gesture = null; // pointer press in progress: pan, drag or button press
 
     this.initCanvasSize();
     this.initUI();
@@ -74,10 +89,12 @@ class App {
     this.canvas.style.height = `${rect.height}px`;
     this.ctx.scale(dpr, dpr);
 
-    // Center breadboard initially
+    // Fit the whole board in the available area
     const dim = this.breadboard.getDimensions();
-    this.panX = Math.max(20, (rect.width - dim.width) / 2);
-    this.panY = Math.max(20, (rect.height - dim.height) / 2);
+    const margin = 20;
+    this.zoom = Math.max(0.4, Math.min(1.5, (rect.width - margin * 2) / dim.width, (rect.height - margin * 2) / dim.height));
+    this.panX = Math.max(margin, (rect.width - dim.width * this.zoom) / 2);
+    this.panY = Math.max(margin, (rect.height - dim.height * this.zoom) / 2);
   }
 
   initUI() {
@@ -104,8 +121,8 @@ class App {
         pwr.togglePower();
       } else {
         // Add a power module if none exists
-        const newPwr = new PowerModuleComponent();
-        this.components.unshift(newPwr);
+        this.components.unshift(this.createPowerModule());
+        this.onCircuitEdited();
       }
       this.updatePowerButtonUI();
       this.runSimulation();
@@ -119,15 +136,19 @@ class App {
         pm.voltageTop = val;
         pm.voltageBottom = val;
       });
+      this.updatePowerButtonUI();
+      this.updateGuideUI();
       this.runSimulation();
     });
 
     // Clear Board
     document.getElementById('btnClearBoard').addEventListener('click', () => {
       if (confirm('Deseja limpar todos os componentes da protoboard?')) {
-        this.components = [new PowerModuleComponent()];
+        this.components = [this.createPowerModule()];
         this.selectedComponent = null;
         this.wireStartPin = null;
+        this.onCircuitEdited();
+        this.updatePowerButtonUI();
         this.updateInspectorUI();
         this.runSimulation();
       }
@@ -162,22 +183,18 @@ class App {
     // Zoom and Canvas Buttons
     document.getElementById('btnZoomIn').addEventListener('click', () => this.adjustZoom(0.15));
     document.getElementById('btnZoomOut').addEventListener('click', () => this.adjustZoom(-0.15));
-    document.getElementById('btnResetZoom').addEventListener('click', () => {
-      this.zoom = 1.0;
-      this.initCanvasSize();
-    });
+    document.getElementById('btnResetZoom').addEventListener('click', () => this.initCanvasSize());
 
     document.getElementById('btnRotateSelected').addEventListener('click', () => this.rotateSelected());
     document.getElementById('btnDeleteSelected').addEventListener('click', () => this.deleteSelected());
 
     // Multimeter button
-    const btnMulti = document.getElementById('btnMultimeterMode');
-    btnMulti.addEventListener('click', () => {
-      this.multimeterActive = !this.multimeterActive;
-      btnMulti.classList.toggle('btn-primary', this.multimeterActive);
-      this.setHint(this.multimeterActive ? '📟 Modo Multímetro: Clique em um furo da protoboard para medir a voltagem.' : '');
+    document.getElementById('btnMultimeterMode').addEventListener('click', () => {
+      this.setMultimeter(!this.multimeterActive);
       this.switchTab('tabMultimeter');
     });
+    document.getElementById('probeRedStatus').addEventListener('click', () => this.selectProbe('red'));
+    document.getElementById('probeBlackStatus').addEventListener('click', () => this.selectProbe('black'));
 
     // Tabs
     document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -186,6 +203,33 @@ class App {
         this.switchTab(tabId);
       });
     });
+  }
+
+  createPowerModule() {
+    const pwr = new PowerModuleComponent();
+    const volts = parseFloat(document.getElementById('selectVoltage').value);
+    pwr.voltageTop = volts;
+    pwr.voltageBottom = volts;
+    return pwr;
+  }
+
+  setMultimeter(active) {
+    if (active) this.setTool(null);
+    this.multimeterActive = active;
+    document.getElementById('btnMultimeterMode').classList.toggle('btn-primary', active);
+    this.setHint(active ? '📟 Clique em um furo para a ponta vermelha. Botão direito (ou a ponta preta no painel) posiciona o COM.' : '');
+  }
+
+  selectProbe(probe) {
+    this.activeProbe = probe;
+    if (!this.multimeterActive) this.setMultimeter(true);
+    this.updateMultimeterUI();
+  }
+
+  placeProbe(probe, pin) {
+    if (probe === 'red') this.probeRedPin = pin.id;
+    else this.probeBlackPin = pin.id;
+    this.updateMultimeterUI();
   }
 
   switchTab(tabId) {
@@ -204,6 +248,7 @@ class App {
   }
 
   setTool(tool, extraProps = {}) {
+    if (tool && this.multimeterActive) this.setMultimeter(false);
     this.activeTool = tool;
     this.activeToolProps = extraProps;
     this.wireStartPin = null;
@@ -226,23 +271,42 @@ class App {
     this.selectedComponent = null;
     this.wireStartPin = null;
 
-    // Update physical assembly guide
-    document.getElementById('guideCircuitTitle').textContent = preset.title;
-    document.getElementById('guideCircuitDesc').textContent = preset.description;
-    
-    const stepList = document.getElementById('guideStepList');
-    stepList.innerHTML = '';
-    preset.steps.forEach(step => {
-      const div = document.createElement('div');
-      div.className = 'step-item';
-      div.innerHTML = step.replace(/(E\d+|D\d+|C\d+|B\d+|A\d+|\(\+\)|\(\-\)|220Ω|330Ω|10kΩ)/g, '<b>$1</b>');
-      stepList.appendChild(div);
-    });
+    // Keep the voltage the user chose
+    const pwr = this.components.find(c => c.type === 'power_module');
+    const volts = parseFloat(document.getElementById('selectVoltage').value);
+    pwr.voltageTop = volts;
+    pwr.voltageBottom = volts;
 
+    this.preset = preset;
+    this.updateGuideUI();
     document.getElementById('selectCircuitPreset').value = presetId;
     this.updatePowerButtonUI();
     this.runSimulation();
     this.updateInspectorUI();
+  }
+
+  /** Call after any change to which components are on the board or where. */
+  onCircuitEdited() {
+    this.preset = null;
+    document.getElementById('selectCircuitPreset').value = '';
+    this.updateGuideUI();
+  }
+
+  updateGuideUI() {
+    document.getElementById('guideCircuitTitle').textContent = this.preset?.title ?? DEFAULT_GUIDE_TITLE;
+    document.getElementById('guideCircuitDesc').textContent = this.preset?.description ?? DEFAULT_GUIDE_DESC;
+
+    const steps = buildAssemblySteps(this.breadboard, this.components, this.preset?.tip);
+    if (steps.length === 0) steps.push('Coloque componentes na protoboard ou escolha um exemplo no topo para gerar o passo a passo.');
+
+    const stepList = document.getElementById('guideStepList');
+    stepList.innerHTML = '';
+    steps.forEach((step, i) => {
+      const div = document.createElement('div');
+      div.className = 'step-item';
+      div.innerHTML = `${i + 1}. ${step}`;
+      stepList.appendChild(div);
+    });
   }
 
   updatePowerButtonUI() {
@@ -265,10 +329,12 @@ class App {
   initEvents() {
     window.addEventListener('resize', () => this.initCanvasSize());
 
-    // Canvas Mouse Events
-    this.canvas.addEventListener('mousedown', (e) => this.onMouseDown(e));
-    this.canvas.addEventListener('mousemove', (e) => this.onMouseMove(e));
-    window.addEventListener('mouseup', (e) => this.onMouseUp(e));
+    // Canvas pointer events (mouse, pen and touch)
+    this.canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    this.canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    this.canvas.addEventListener('pointerup', () => this.onPointerUp());
+    this.canvas.addEventListener('pointercancel', () => this.onPointerUp());
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     this.canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
 
     // Keyboard Shortcuts
@@ -283,10 +349,7 @@ class App {
         }
       } else if (e.key === 'Escape') {
         this.setTool(null);
-        this.multimeterActive = false;
-        document.getElementById('btnMultimeterMode').classList.remove('btn-primary');
-        this.wireStartPin = null;
-        this.setHint('');
+        this.setMultimeter(false);
       }
     });
   }
@@ -302,85 +365,116 @@ class App {
     return { x, y };
   }
 
-  onMouseDown(e) {
+  onPointerDown(e) {
+    if (this.gesture) return; // ignore extra fingers/buttons
     const { x, y } = this.screenToWorld(e.clientX, e.clientY);
-
-    // Pan with Middle Click or Right Click or Space
-    if (e.button === 1 || e.button === 2 || e.spaceKey) {
-      this.isPanning = true;
-      this.lastMouseX = e.clientX;
-      this.lastMouseY = e.clientY;
-      return;
-    }
+    const pin = this.breadboard.findNearestPin(x, y, 16);
+    this.canvas.setPointerCapture(e.pointerId);
+    this.hoveredPin = pin;
 
     // Audio Click FX
     this.audioEngine.playClick();
 
-    // 1. Multimeter Probe Placement
-    if (this.multimeterActive) {
-      const pin = this.breadboard.findNearestPin(x, y, 16);
-      if (pin) {
-        if (e.button === 0) {
-          this.probeRedPin = pin.id;
-          document.getElementById('probeRedStatus').textContent = `Ponta Vermelha (+): ${pin.label} (${pin.id})`;
-        } else {
-          this.probeBlackPin = pin.id;
-          document.getElementById('probeBlackStatus').textContent = `Ponta Preta (COM): ${pin.label} (${pin.id})`;
-        }
-        this.updateMultimeterUI();
-      }
+    // 1. Multimeter Probe Placement (left = selected probe, right = black)
+    if (this.multimeterActive && pin && e.button !== 1) {
+      this.placeProbe(e.button === 2 ? 'black' : this.activeProbe, pin);
       return;
     }
 
     // 2. Active Tool Insertion (Component or Wire)
-    if (this.activeTool) {
-      const pin = this.breadboard.findNearestPin(x, y, 16);
-      if (pin) {
-        this.handleToolPlacement(pin);
+    if (this.activeTool && pin && e.button === 0) {
+      this.handleToolPlacement(pin);
+      return;
+    }
+
+    const comp = e.button === 0 && !this.activeTool && !this.multimeterActive ? this.findComponentAt(x, y) : null;
+
+    // 3. Empty area, or middle/right button: pan
+    if (!comp) {
+      this.gesture = { type: 'pan', lastX: e.clientX, lastY: e.clientY };
+      if (e.button === 0 && !this.activeTool && !this.multimeterActive) {
+        this.selectedComponent = null;
+        this.updateInspectorUI();
       }
       return;
     }
 
-    // 3. Interactive Component Clicks (Button toggle, Potentiometer, Power Module)
-    const clickedComp = this.findComponentAt(x, y);
-    if (clickedComp) {
-      this.selectedComponent = clickedComp;
-      this.updateInspectorUI();
-
-      if (clickedComp.type === 'button') {
-        clickedComp.toggle();
-        this.runSimulation();
-      } else if (clickedComp.type === 'power_module') {
-        clickedComp.togglePower();
+    // 4. Component: select, and press the button / toggle the supply / start a possible drag
+    this.selectedComponent = comp;
+    if (comp.type === 'power_module') {
+      if (comp.isOnSwitch(this.breadboard, x, y)) {
+        comp.togglePower();
         this.updatePowerButtonUI();
         this.runSimulation();
       }
+      this.updateInspectorUI();
       return;
     }
 
-    // Check if clicked near a pin to select connected component or clear selection
-    this.selectedComponent = null;
+    this.gesture = {
+      type: 'component',
+      comp,
+      startX: e.clientX,
+      startY: e.clientY,
+      startWorld: { x, y },
+      originPinIds: comp.pins.map(p => p.pinId),
+      legIndex: this.findLegAt(comp, x, y),
+      dragging: false,
+      wasPressed: comp.isPressed
+    };
+    if (comp.type === 'button') {
+      comp.isPressed = true;
+      this.runSimulation();
+    }
     this.updateInspectorUI();
   }
 
-  onMouseMove(e) {
-    if (this.isPanning) {
-      const dx = e.clientX - this.lastMouseX;
-      const dy = e.clientY - this.lastMouseY;
-      this.panX += dx;
-      this.panY += dy;
-      this.lastMouseX = e.clientX;
-      this.lastMouseY = e.clientY;
+  onPointerMove(e) {
+    const { x, y } = this.screenToWorld(e.clientX, e.clientY);
+    this.hoveredPin = this.breadboard.findNearestPin(x, y, 16);
+    const g = this.gesture;
+
+    if (!g) {
+      if (!this.activeTool && !this.multimeterActive) {
+        this.canvas.style.cursor = this.findComponentAt(x, y) ? 'pointer' : 'grab';
+      } else {
+        this.canvas.style.cursor = 'crosshair';
+      }
       return;
     }
 
-    const { x, y } = this.screenToWorld(e.clientX, e.clientY);
-    this.hoveredPin = this.breadboard.findNearestPin(x, y, 16);
-    this.hoveredComponent = this.findComponentAt(x, y);
+    if (g.type === 'pan') {
+      this.panX += e.clientX - g.lastX;
+      this.panY += e.clientY - g.lastY;
+      g.lastX = e.clientX;
+      g.lastY = e.clientY;
+      return;
+    }
+
+    if (!g.dragging) {
+      if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < DRAG_THRESHOLD) return;
+      g.dragging = true;
+      this.canvas.style.cursor = 'grabbing';
+      if (g.comp.type === 'button') g.comp.isPressed = g.wasPressed;
+    }
+    // Only the drawing follows the drag; the circuit is simulated again on release,
+    // so passing over other holes can't burn anything
+    if (g.legIndex >= 0) {
+      if (this.hoveredPin) moveLeg(this.components, g.comp, g.legIndex, this.hoveredPin.id);
+    } else {
+      moveComponent(this.breadboard, this.components, g.comp, g.originPinIds, x - g.startWorld.x, y - g.startWorld.y);
+    }
   }
 
-  onMouseUp(e) {
-    this.isPanning = false;
+  onPointerUp() {
+    const g = this.gesture;
+    this.gesture = null;
+    if (g?.type !== 'component') return;
+
+    if (g.comp.type === 'button') g.comp.isPressed = g.wasPressed;
+    if (g.comp.pins.some((p, i) => p.pinId !== g.originPinIds[i])) this.onCircuitEdited();
+    this.runSimulation();
+    this.updateInspectorUI();
   }
 
   onWheel(e) {
@@ -404,9 +498,11 @@ class App {
 
   handleToolPlacement(pin) {
     if (this.activeTool === 'wire') {
-      if (!this.wireStartPin) {
+      if (findOccupant(this.components, pin.id)) {
+        this.setHint(`⚠️ O furo ${this.breadboard.describePin(pin.id)} já está ocupado. Use outro da mesma coluna.`);
+      } else if (!this.wireStartPin) {
         this.wireStartPin = pin.id;
-        this.setHint(`🧶 Conectando Fio Jumper: Ponta 1 fixada no pino ${pin.id}. Clique no segundo pino para finalizar.`);
+        this.setHint(`🧶 Ponta 1 em ${this.breadboard.describePin(pin.id)}. Clique no segundo furo para finalizar.`);
       } else {
         if (this.wireStartPin !== pin.id) {
           const wire = new WireComponent(this.wireColor);
@@ -415,6 +511,7 @@ class App {
           this.components.push(wire);
           this.selectedComponent = wire;
           this.wireStartPin = null;
+          this.onCircuitEdited();
           this.runSimulation();
           this.updateInspectorUI();
           this.setHint(`✅ Fio Jumper conectado com sucesso!`);
@@ -423,94 +520,80 @@ class App {
       return;
     }
 
-    let comp = null;
-    const col = pin.col || 10;
-    const row = pin.row || 'e';
-
-    if (this.activeTool === 'resistor') {
-      const val = parseInt(this.activeToolProps.val) || 220;
-      comp = new ResistorComponent(val);
-      // Place horizontally spanning 5 holes
-      const nextCol = Math.min(63, col + 5);
-      comp.pins[0].pinId = pin.id;
-      comp.pins[1].pinId = `${row}${nextCol}`;
-    } else if (this.activeTool === 'led') {
-      const color = this.activeToolProps.color || 'red';
-      comp = new LedComponent(color);
-      const nextCol = Math.min(63, col + 1);
-      comp.pins[0].pinId = pin.id; // Anode
-      comp.pins[1].pinId = `${row}${nextCol}`; // Cathode
-    } else if (this.activeTool === 'button') {
-      comp = new PushButtonComponent();
-      const nextCol = Math.min(63, col + 2);
-      comp.pins[0].pinId = `d${col}`;
-      comp.pins[1].pinId = `c${col}`;
-      comp.pins[2].pinId = `d${nextCol}`;
-      comp.pins[3].pinId = `c${nextCol}`;
-    } else if (this.activeTool === 'potentiometer') {
-      comp = new PotentiometerComponent(10000);
-      comp.pins[0].pinId = `${row}${col}`;
-      comp.pins[1].pinId = `${row}${Math.min(63, col + 1)}`;
-      comp.pins[2].pinId = `${row}${Math.min(63, col + 2)}`;
-    } else if (this.activeTool === 'ldr') {
-      comp = new LdrComponent();
-      comp.pins[0].pinId = pin.id;
-      comp.pins[1].pinId = `${row}${Math.min(63, col + 2)}`;
-    } else if (this.activeTool === 'buzzer') {
-      comp = new BuzzerComponent();
-      comp.pins[0].pinId = pin.id;
-      comp.pins[1].pinId = `${row}${Math.min(63, col + 2)}`;
-    } else if (this.activeTool === 'transistor_npn') {
-      comp = new TransistorNpnComponent();
-      comp.pins[0].pinId = `${row}${col}`; // C
-      comp.pins[1].pinId = `${row}${Math.min(63, col + 1)}`; // B
-      comp.pins[2].pinId = `${row}${Math.min(63, col + 2)}`; // E
-    } else if (this.activeTool === 'power_module') {
-      comp = new PowerModuleComponent();
+    let comp;
+    if (this.activeTool === 'power_module') {
+      comp = this.createPowerModule();
       this.components = this.components.filter(c => c.type !== 'power_module');
+    } else {
+      const plan = planPlacement(this.breadboard, this.components, this.activeTool, pin);
+      if (plan.error) {
+        this.setHint(`⚠️ ${plan.error}`);
+        return;
+      }
+      comp = this.createComponent(this.activeTool, this.activeToolProps);
+      plan.pinIds.forEach((id, i) => comp.setPinConnection(i, id));
     }
 
-    if (comp) {
-      this.components.push(comp);
-      this.selectedComponent = comp;
-      this.setTool(null);
-      this.runSimulation();
-      this.updateInspectorUI();
+    this.components.push(comp);
+    this.selectedComponent = comp;
+    this.setTool(null);
+    this.onCircuitEdited();
+    this.updatePowerButtonUI();
+    this.runSimulation();
+    this.updateInspectorUI();
+  }
+
+  createComponent(type, { val, color } = {}) {
+    switch (type) {
+      case 'resistor': return new ResistorComponent(parseInt(val) || 220);
+      case 'led': return new LedComponent(color || 'red');
+      case 'button': return new PushButtonComponent();
+      case 'potentiometer': return new PotentiometerComponent(10000);
+      case 'ldr': return new LdrComponent();
+      case 'buzzer': return new BuzzerComponent();
+      case 'transistor_npn': return new TransistorNpnComponent();
+      default: throw new Error(`Componente desconhecido: ${type}`);
     }
   }
 
+  /** Closest component under the point; the one drawn on top wins ties. */
   findComponentAt(x, y) {
-    for (let i = this.components.length - 1; i >= 0; i--) {
-      const comp = this.components[i];
-      for (const pinRef of comp.pins) {
-        const bPin = this.breadboard.getPin(pinRef.pinId);
-        if (bPin && Math.hypot(bPin.x - x, bPin.y - y) < 14) {
-          return comp;
-        }
+    let best = null;
+    let bestDist = 12;
+    for (const comp of this.components) {
+      const dist = comp.distanceTo(this.breadboard, x, y);
+      if (dist <= bestDist) {
+        best = comp;
+        bestDist = dist;
       }
     }
-    return null;
+    return best;
+  }
+
+  /** Leg under the point that can be moved by itself, or -1 to move the whole component. */
+  findLegAt(comp, x, y) {
+    if (!FLEXIBLE_TYPES.has(comp.type)) return -1;
+    // On short components the legs overlap the body, so only their outer part counts
+    const [a, b] = comp.pins.map(p => this.breadboard.getPin(p.pinId));
+    const reach = Math.min(9, Math.hypot(a.x - b.x, a.y - b.y) * 0.3);
+    return [a, b].findIndex(p => Math.hypot(p.x - x, p.y - y) <= reach);
   }
 
   rotateSelected() {
     if (!this.selectedComponent) return;
-    const comp = this.selectedComponent;
-    
-    // Swap pin orientations (e.g. swap anode/cathode or rotate vertically)
-    if (comp.pins.length >= 2) {
-      const p0 = comp.pins[0].pinId;
-      const p1 = comp.pins[1].pinId;
-      comp.pins[0].pinId = p1;
-      comp.pins[1].pinId = p0;
-      this.runSimulation();
-      this.updateInspectorUI();
-    }
+    flipComponent(this.selectedComponent);
+    this.onCircuitEdited();
+    this.runSimulation();
+    this.updateInspectorUI();
   }
 
   deleteSelected() {
     if (!this.selectedComponent) return;
     this.components = this.components.filter(c => c !== this.selectedComponent);
     this.selectedComponent = null;
+    this.gesture = null;
+    this.onCircuitEdited();
+    this.updatePowerButtonUI();
     this.runSimulation();
     this.updateInspectorUI();
   }
@@ -519,46 +602,108 @@ class App {
     const result = this.simulator.step(this.components);
 
     // Update telemetry
-    document.getElementById('statVoltage').textContent = `${(this.components.find(c => c.type === 'power_module')?.voltageTop || 5.0).toFixed(1)} V`;
-    document.getElementById('statCurrent').textContent = `${result.totalCurrent} mA`;
-    document.getElementById('statPower').textContent = `${result.totalPower} mW`;
+    const pwr = this.components.find(c => c.type === 'power_module' && c.isOn);
+    const digits = result.totalCurrent < 100 ? 1 : 0;
+    const invalid = result.isShortCircuit ? '⚠️ curto' : null;
+    document.getElementById('statVoltage').textContent = `${(pwr?.voltageTop ?? 0).toFixed(1)} V`;
+    document.getElementById('statCurrent').textContent = invalid ?? `${result.totalCurrent.toFixed(digits)} mA`;
+    document.getElementById('statPower').textContent = invalid ?? `${result.totalPower.toFixed(digits)} mW`;
     document.getElementById('statCount').textContent = this.components.length;
 
     // Update status badge
-    const badge = document.getElementById('statusBadge');
-    const text = document.getElementById('statusText');
-
-    if (result.isShortCircuit) {
-      badge.className = 'status-badge danger';
-      text.textContent = '⚠️ CURTO-CIRCUITO!';
-    } else {
-      badge.className = 'status-badge';
-      text.textContent = 'Circuito Normal';
-    }
+    const worst = ['danger', 'warn', 'info'].find(level => result.logs.some(l => l.level === level));
+    document.getElementById('statusBadge').className = `status-badge ${worst ?? ''}`;
+    document.getElementById('statusText').textContent =
+      result.isShortCircuit ? 'CURTO-CIRCUITO!'
+      : result.isOverload ? 'SOBRECARGA!'
+      : worst === 'danger' ? 'Componente queimado'
+      : worst === 'warn' ? 'Atenção'
+      : worst === 'info' ? 'Desligado'
+      : 'Circuito Normal';
 
     // Update Logs
     const logBox = document.getElementById('diagnosticLogs');
-    if (result.logs.length > 0) {
-      logBox.innerHTML = '';
-      result.logs.forEach(l => {
-        const div = document.createElement('div');
-        div.className = `log-item ${result.isShortCircuit ? 'danger' : 'warn'}`;
-        div.textContent = l;
-        logBox.appendChild(div);
-      });
-    }
+    logBox.innerHTML = '';
+    const logs = result.logs.length > 0 ? result.logs : [{ level: 'info', text: '✅ Nenhum problema encontrado.' }];
+    logs.forEach(({ level, text }) => {
+      const div = document.createElement('div');
+      div.className = `log-item ${level}`;
+      div.textContent = text;
+      logBox.appendChild(div);
+    });
 
     this.updateMultimeterUI();
+    this.refreshInspectorReadings();
   }
 
   updateMultimeterUI() {
-    const lcd = document.getElementById('multimeterLcd');
-    if (!this.probeRedPin) {
-      lcd.textContent = '0.000 V';
-      return;
+    const name = id => this.breadboard.describePin(id);
+    const red = document.getElementById('probeRedStatus');
+    const black = document.getElementById('probeBlackStatus');
+    red.textContent = `Ponta Vermelha (+): ${this.probeRedPin ? name(this.probeRedPin) : 'nenhuma'}`;
+    black.textContent = `Ponta Preta (COM): ${this.probeBlackPin ? name(this.probeBlackPin) : 'GND'}`;
+    red.classList.toggle('active', this.activeProbe === 'red');
+    black.classList.toggle('active', this.activeProbe === 'black');
+
+    const val = this.probeRedPin ? this.simulator.measureVoltage(this.probeRedPin, this.probeBlackPin) : 0;
+    document.getElementById('multimeterLcd').textContent = `${val.toFixed(3).replace('-0.000', '0.000')} V`;
+  }
+
+  /** Simulated values shown in the inspector, by data-reading name. */
+  getReadings(comp) {
+    switch (comp.type) {
+      case 'resistor':
+        return {
+          drop: `${comp.voltageDrop.toFixed(2)} V`,
+          current: mA(comp.current),
+          power: `${(comp.voltageDrop * comp.current * 1000).toFixed(0)} mW`
+        };
+      case 'led':
+        return {
+          state: comp.isBurnt ? '💥 QUEIMADO' : comp.brightness > 0 ? '💡 Aceso' : '⚪ Apagado',
+          current: mA(comp.current)
+        };
+      case 'potentiometer':
+        return {
+          ratio: `${Math.round(comp.ratio * 100)}%`,
+          r1: kOhm(comp.getEffectiveResistance1()),
+          r2: kOhm(comp.getEffectiveResistance2())
+        };
+      case 'ldr':
+        return { light: `${Math.round(comp.lightLevel * 100)}%`, r: kOhm(comp.getResistance()), current: mA(comp.current) };
+      case 'buzzer':
+        return { state: comp.isActive ? '🔔 Tocando' : '🔕 Silencioso', current: mA(comp.current) };
+      case 'transistor_npn':
+        return {
+          state: comp.isConducting ? '✅ Conduzindo' : '⛔ Cortado',
+          current: mA(comp.current),
+          base: `${(comp.baseCurrent * 1000).toFixed(3)} mA`
+        };
+      default:
+        return {};
     }
-    const val = this.simulator.measureVoltage(this.probeRedPin, this.probeBlackPin);
-    lcd.textContent = `${val.toFixed(3)} V`;
+  }
+
+  /** Updates only the numbers, keeping the inputs (and their focus/drag) intact. */
+  refreshInspectorReadings() {
+    const comp = this.selectedComponent;
+    if (!comp) return;
+    document.getElementById('selectedCompTitle').textContent = comp.name;
+    const details = document.getElementById('selectedCompDetails');
+    for (const [name, value] of Object.entries(this.getReadings(comp))) {
+      const el = details.querySelector(`[data-reading="${name}"]`);
+      if (el) el.textContent = value;
+    }
+    const replace = document.getElementById('btnReplaceLed');
+    if (replace) replace.hidden = !comp.isBurnt;
+    const bands = document.getElementById('resistorBands');
+    if (bands) this.renderResistorBands(bands, comp.resistance);
+  }
+
+  renderResistorBands(container, resistance) {
+    container.innerHTML = getResistorBands(resistance)
+      .map(b => `<div class="color-band" style="background-color: ${b.color};" title="${b.name}"></div>`)
+      .join('');
   }
 
   updateInspectorUI() {
@@ -580,7 +725,6 @@ class App {
     let html = '';
 
     if (comp.type === 'resistor') {
-      const bands = getResistorColorBands(comp.resistance);
       html = `
         <div class="prop-group">
           <label class="prop-label">Resistência (Ohms):</label>
@@ -588,12 +732,12 @@ class App {
         </div>
         <div class="prop-group" style="margin-top: 8px;">
           <label class="prop-label">Código de Cores (4 faixas):</label>
-          <div class="resistor-band-preview">
-            ${bands.map(b => `<div class="color-band" style="background-color: ${b};"></div>`).join('')}
-          </div>
+          <div class="resistor-band-preview" id="resistorBands"></div>
         </div>
         <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">
-          ⚡ Queda de Tensão: <b>${(comp.voltageDrop || 0).toFixed(2)}V</b> | Corrente: <b>${((comp.current || 0) * 1000).toFixed(1)}mA</b>
+          Queda de Tensão: <b data-reading="drop"></b><br>
+          Corrente: <b data-reading="current"></b><br>
+          Potência: <b data-reading="power"></b> (Máx: 250 mW)
         </div>
       `;
     } else if (comp.type === 'led') {
@@ -605,40 +749,58 @@ class App {
           </select>
         </div>
         <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">
-          Estado: <b>${comp.isBurnt ? '💥 QUEIMADO' : comp.brightness > 0.05 ? '💡 Acesol' : '⚪ Apagado'}</b><br>
-          Corrente: <b>${((comp.current || 0) * 1000).toFixed(1)} mA</b> (Máx: 30mA)
+          Estado: <b data-reading="state"></b><br>
+          Corrente: <b data-reading="current"></b> (Máx: 30 mA)
         </div>
+        <button class="btn btn-primary" id="btnReplaceLed" style="width: 100%; margin-top: 8px; justify-content: center;" hidden>🔧 Trocar LED queimado</button>
       `;
     } else if (comp.type === 'potentiometer') {
       html = `
         <div class="prop-group">
-          <label class="prop-label">Giro do Potenciômetro (${Math.round(comp.ratio * 100)}%):</label>
+          <label class="prop-label">Giro do Potenciômetro (<span data-reading="ratio"></span>):</label>
           <div class="slider-group">
             <input type="range" class="slider" id="propPotRatio" min="0" max="1" step="0.01" value="${comp.ratio}">
           </div>
         </div>
         <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">
-          R1 (T1-Wiper): <b>${(comp.getEffectiveResistance1() / 1000).toFixed(2)} kΩ</b><br>
-          R2 (Wiper-T2): <b>${(comp.getEffectiveResistance2() / 1000).toFixed(2)} kΩ</b>
+          R1 (T1-Wiper): <b data-reading="r1"></b><br>
+          R2 (Wiper-T2): <b data-reading="r2"></b>
         </div>
       `;
     } else if (comp.type === 'ldr') {
       html = `
         <div class="prop-group">
-          <label class="prop-label">Luz Ambiente (${Math.round(comp.lightLevel * 100)}%):</label>
+          <label class="prop-label">Luz Ambiente (<span data-reading="light"></span>):</label>
           <div class="slider-group">
             <input type="range" class="slider" id="propLdrLight" min="0" max="1" step="0.01" value="${comp.lightLevel}">
           </div>
         </div>
         <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">
-          Resistência Atual: <b>${(comp.getResistance() / 1000).toFixed(1)} kΩ</b>
+          Resistência Atual: <b data-reading="r"></b><br>
+          Corrente: <b data-reading="current"></b>
         </div>
       `;
     } else if (comp.type === 'button') {
       html = `
         <button class="btn btn-primary" id="btnInspectPress" style="width: 100%; justify-content: center;">
-          ${comp.isPressed ? '🔓 Soltar Botão' : '🔘 Pressionar Botão'}
+          ${comp.isPressed ? '🔓 Soltar Botão' : '🔒 Travar Pressionado'}
         </button>
+        <div style="font-size: 11px; margin-top: 8px; color: var(--text-muted);">Na protoboard, o botão só conduz enquanto você o mantém pressionado.</div>
+      `;
+    } else if (comp.type === 'buzzer') {
+      html = `
+        <div style="font-size: 11px; color: var(--text-muted);">
+          Estado: <b data-reading="state"></b><br>
+          Corrente: <b data-reading="current"></b>
+        </div>
+      `;
+    } else if (comp.type === 'transistor_npn') {
+      html = `
+        <div style="font-size: 11px; color: var(--text-muted);">
+          Estado: <b data-reading="state"></b><br>
+          Corrente de coletor: <b data-reading="current"></b><br>
+          Corrente de base: <b data-reading="base"></b>
+        </div>
       `;
     }
 
@@ -647,20 +809,24 @@ class App {
       <div style="margin-top: 12px; border-top: 1px solid var(--border-color); padding-top: 8px;">
         <span class="prop-label">Conexões nos Furos:</span>
         <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #38bdf8; margin-top: 4px;">
-          ${comp.pins.map(p => `${p.name}: <b>${p.pinId || 'Livre'}</b>`).join('<br>')}
+          ${comp.pins.map(p => `${p.name}: <b>${this.breadboard.describePin(p.pinId)}</b>`).join('<br>')}
         </div>
       </div>
     `;
 
     details.innerHTML = html;
+    this.refreshInspectorReadings();
 
     // Attach Inspector Event Handlers
     const resInput = document.getElementById('propResistorVal');
     if (resInput) {
-      resInput.addEventListener('input', (e) => {
-        comp.setResistance(parseFloat(e.target.value) || 220);
+      // 'change', not 'input': typing 4700 would go through 4Ω and burn the LED
+      resInput.addEventListener('change', (e) => {
+        const ohms = parseFloat(e.target.value);
+        if (ohms >= 1) comp.setResistance(ohms);
+        e.target.value = comp.resistance;
+        this.onCircuitEdited();
         this.runSimulation();
-        this.updateInspectorUI();
       });
     }
 
@@ -668,17 +834,21 @@ class App {
     if (ledSelect) {
       ledSelect.addEventListener('change', (e) => {
         comp.setColor(e.target.value);
+        this.onCircuitEdited();
         this.runSimulation();
-        this.updateInspectorUI();
       });
     }
+
+    document.getElementById('btnReplaceLed')?.addEventListener('click', () => {
+      comp.isBurnt = false;
+      this.runSimulation();
+    });
 
     const potSlider = document.getElementById('propPotRatio');
     if (potSlider) {
       potSlider.addEventListener('input', (e) => {
         comp.setRatio(parseFloat(e.target.value));
         this.runSimulation();
-        this.updateInspectorUI();
       });
     }
 
@@ -687,7 +857,6 @@ class App {
       ldrSlider.addEventListener('input', (e) => {
         comp.setLightLevel(parseFloat(e.target.value));
         this.runSimulation();
-        this.updateInspectorUI();
       });
     }
 
@@ -757,6 +926,8 @@ class App {
       this.drawMultimeterProbes();
     }
 
+    if (this.hoveredPin) this.drawPinTooltip(this.hoveredPin);
+
     this.ctx.restore();
   }
 
@@ -791,8 +962,8 @@ class App {
     // Power Rail Lines (Red for +, Blue for -)
     const topMinusY = this.breadboard.margin.top;
     const topPlusY = this.breadboard.margin.top + this.breadboard.pitch;
-    const botPlusY = this.breadboard.getPin('BP_PLUS_1')?.y || (h - 60);
-    const botMinusY = this.breadboard.getPin('BP_MINUS_1')?.y || (h - 40);
+    const botPlusY = this.breadboard.getPin('BP_PLUS_3').y;
+    const botMinusY = this.breadboard.getPin('BP_MINUS_3').y;
 
     const railStartX = this.breadboard.margin.left - 10;
     const railEndX = this.breadboard.margin.left + (this.breadboard.cols - 1) * this.breadboard.pitch + 10;
@@ -898,19 +1069,24 @@ class App {
       }
     }
 
-    // Draw coordinate tooltip
+    this.ctx.restore();
+  }
+
+  drawPinTooltip(pin) {
+    this.ctx.save();
+    const text = pin.type === 'terminal' ? pin.id.toUpperCase() : `${pin.label} col ${pin.col}`;
     this.ctx.fillStyle = '#0f172a';
     this.ctx.strokeStyle = '#38bdf8';
     this.ctx.lineWidth = 1;
     this.ctx.beginPath();
-    this.ctx.roundRect(pin.x - 24, pin.y - 32, 48, 18, 4);
+    this.ctx.roundRect(pin.x - 28, pin.y - 32, 56, 18, 4);
     this.ctx.fill();
     this.ctx.stroke();
 
     this.ctx.fillStyle = '#ffffff';
     this.ctx.font = 'bold 10px monospace';
     this.ctx.textAlign = 'center';
-    this.ctx.fillText(pin.id, pin.x, pin.y - 20);
+    this.ctx.fillText(text, pin.x, pin.y - 20);
 
     this.ctx.restore();
   }

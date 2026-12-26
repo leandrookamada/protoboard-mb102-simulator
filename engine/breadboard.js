@@ -1,3 +1,8 @@
+/** Rails have 50 holes: 10 blocks of 5, centered on the 63 columns (3-7, 9-13, ... 57-61). */
+export function isRailColumn(col) {
+  return col >= 3 && col <= 61 && (col - 3) % 6 !== 5;
+}
+
 /**
  * Breadboard Engine for MB-102 (830 Holes)
  * Models physical hole layout, coordinates, and electrical connectivity groups.
@@ -26,6 +31,7 @@ export class BreadboardModel {
     // --- TOP POWER RAILS (Negative and Positive) ---
     // Rail: Top Minus (-)
     for (let c = 1; c <= this.cols; c++) {
+      if (!isRailColumn(c)) continue;
       const pinId = `TP_MINUS_${c}`;
       const x = this.margin.left + (c - 1) * this.pitch;
       const y = currentY;
@@ -36,6 +42,7 @@ export class BreadboardModel {
 
     // Rail: Top Plus (+)
     for (let c = 1; c <= this.cols; c++) {
+      if (!isRailColumn(c)) continue;
       const pinId = `TP_PLUS_${c}`;
       const x = this.margin.left + (c - 1) * this.pitch;
       const y = currentY;
@@ -78,6 +85,7 @@ export class BreadboardModel {
     // --- BOTTOM POWER RAILS (Positive and Negative) ---
     // Rail: Bottom Plus (+)
     for (let c = 1; c <= this.cols; c++) {
+      if (!isRailColumn(c)) continue;
       const pinId = `BP_PLUS_${c}`;
       const x = this.margin.left + (c - 1) * this.pitch;
       const y = currentY;
@@ -88,6 +96,7 @@ export class BreadboardModel {
 
     // Rail: Bottom Minus (-)
     for (let c = 1; c <= this.cols; c++) {
+      if (!isRailColumn(c)) continue;
       const pinId = `BP_MINUS_${c}`;
       const x = this.margin.left + (c - 1) * this.pitch;
       const y = currentY;
@@ -108,6 +117,15 @@ export class BreadboardModel {
 
   getPin(id) {
     return this.pins.get(id);
+  }
+
+  /** Human-readable hole name, e.g. "E10" or "barramento (+) superior, coluna 10". */
+  describePin(id) {
+    const pin = this.getPin(id);
+    if (!pin) return 'livre';
+    if (pin.type === 'terminal') return id.toUpperCase();
+    const side = pin.rail.startsWith('TOP') ? 'superior' : 'inferior';
+    return `barramento (${pin.label}) ${side}, coluna ${pin.col}`;
   }
 
   getGroupPins(groupId) {

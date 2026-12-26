@@ -58,23 +58,17 @@ export class AudioEngine {
   }
 
   stopBuzzer() {
-    if (!this.isPlaying || !this.gainNode || !this.ctx) return;
+    if (!this.isPlaying) return;
+    // Detach first: a new startBuzzer() during the fade-out gets its own oscillator
+    const { oscillator, gainNode } = this;
+    this.oscillator = null;
+    this.gainNode = null;
+    this.isPlaying = false;
 
-    try {
-      this.gainNode.gain.setValueAtTime(this.gainNode.gain.value, this.ctx.currentTime);
-      this.gainNode.gain.exponentialRampToValueAtTime(0.0001, this.ctx.currentTime + 0.03);
-
-      setTimeout(() => {
-        if (this.oscillator) {
-          this.oscillator.stop();
-          this.oscillator.disconnect();
-          this.oscillator = null;
-        }
-        this.isPlaying = false;
-      }, 40);
-    } catch (e) {
-      this.isPlaying = false;
-    }
+    const now = this.ctx.currentTime;
+    gainNode.gain.cancelScheduledValues(now);
+    gainNode.gain.setTargetAtTime(0, now, 0.01);
+    oscillator.stop(now + 0.06);
   }
 
   playClick() {

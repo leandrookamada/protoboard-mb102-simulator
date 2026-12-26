@@ -176,7 +176,7 @@
     <!-- CENTER CANVAS AREA -->
     <section class="canvas-container" id="canvasContainer">
       <div class="floating-hint" id="floatingHint">
-        <span>💡 Clique em um componente à esquerda e depois clique na protoboard para posicionar.</span>
+        <span>💡 Clique em um componente à esquerda e depois na protoboard. Arraste peças ou pernas para mover.</span>
       </div>
 
       <canvas id="circuitCanvas"></canvas>
@@ -184,8 +184,8 @@
       <div class="canvas-floating-controls">
         <button id="btnZoomIn" class="btn" title="Aumentar Zoom">➕</button>
         <button id="btnZoomOut" class="btn" title="Diminuir Zoom">➖</button>
-        <button id="btnResetZoom" class="btn" title="Centralizar">🎯 Reset</button>
-        <button id="btnRotateSelected" class="btn" title="Girar Componente Selecionado (Tecla R)">🔄 Girar (R)</button>
+        <button id="btnResetZoom" class="btn" title="Mostrar a placa inteira">🎯 Ajustar</button>
+        <button id="btnRotateSelected" class="btn" title="Inverter as pontas do componente selecionado (Tecla R)">🔄 Inverter (R)</button>
         <button id="btnDeleteSelected" class="btn btn-danger" title="Deletar Selecionado (Tecla Del)">❌ Excluir</button>
       </div>
     </section>
@@ -260,8 +260,7 @@
             Siga as instruções abaixo para espetar os componentes exatamente nas mesmas posições da sua protoboard física MB-102.
           </p>
           <div class="step-list" id="guideStepList">
-            <div class="step-item">1. Monte seu circuito no simulador ou escolha um exemplo no topo para gerar o passo a passo.</div>
-          </div>
+            </div>
         </div>
       </div>
 
@@ -279,12 +278,12 @@
           </div>
 
           <div class="multimeter-probes">
-            <div class="probe-indicator red" id="probeRedStatus">Ponta Vermelha (+): Nenhuma</div>
-            <div class="probe-indicator black" id="probeBlackStatus">Ponta Preta (COM): GND</div>
+            <button class="probe-indicator red" id="probeRedStatus"></button>
+            <button class="probe-indicator black" id="probeBlackStatus"></button>
           </div>
 
           <div style="font-size: 11px; color: var(--text-muted); line-height: 1.4; margin-top: 6px;">
-            💡 <b>Como usar:</b> Com o modo multímetro ativo, clique em qualquer furo da protoboard para posicionar a ponta vermelha e medir a tensão naquele nó.
+            💡 <b>Como usar:</b> Com o modo multímetro ativo, clique em um furo para posicionar a ponta vermelha e com o botão direito para a preta. No celular, toque em uma das pontas acima para escolher qual posicionar. Sem ponta preta, a medida é em relação ao GND.
           </div>
         </div>
       </div>

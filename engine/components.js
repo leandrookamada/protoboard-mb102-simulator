@@ -16,30 +16,25 @@ export const RESISTOR_COLORS = [
   { val: 9, color: '#FFFFFF', name: 'Branco', mult: 1000000000 },
 ];
 
-export function getResistorColorBands(resistanceOhms) {
-  let val = Math.round(resistanceOhms);
-  if (val <= 0) val = 1;
-  const str = val.toString();
-  
-  let d1 = 1, d2 = 0, multExp = 0;
-  if (str.length === 1) {
-    d1 = parseInt(str[0]);
-    d2 = 0;
-    multExp = -1; // 0.1
-  } else {
-    d1 = parseInt(str[0]);
-    d2 = parseInt(str[1]);
-    multExp = str.length - 2;
-  }
+const GOLD_BAND = { color: '#D4AF37', name: 'Dourado' }; // x0.1 multiplier / 5% tolerance
 
-  const band1 = RESISTOR_COLORS[d1] ? RESISTOR_COLORS[d1].color : '#8B4513';
-  const band2 = RESISTOR_COLORS[d2] ? RESISTOR_COLORS[d2].color : '#000000';
-  const band3 = (multExp >= 0 && multExp < RESISTOR_COLORS.length) 
-    ? RESISTOR_COLORS[multExp].color 
-    : '#8B4513';
-  const bandGold = '#D4AF37'; // 5% tolerance
+/** The 4 bands of a resistor, as { color, name }. */
+export function getResistorBands(resistanceOhms) {
+  const digits = Math.max(1, Math.round(resistanceOhms)).toString();
+  const multExp = digits.length - 2;
+  return [
+    RESISTOR_COLORS[Number(digits[0])],
+    RESISTOR_COLORS[Number(digits[1] ?? 0)],
+    multExp < 0 ? GOLD_BAND : RESISTOR_COLORS[multExp],
+    GOLD_BAND
+  ];
+}
 
-  return [band1, band2, band3, bandGold];
+export function formatResistance(ohms) {
+  const scaled = (value, unit) => `${Number(value.toFixed(2))}${unit}`.replace('.', ',');
+  if (ohms >= 1e6) return scaled(ohms / 1e6, 'MΩ');
+  if (ohms >= 1e3) return scaled(ohms / 1e3, 'kΩ');
+  return `${ohms}Ω`;
 }
 
 let componentIdCounter = 1;
@@ -71,9 +66,37 @@ export class Component {
     }
   }
 
-  draw(ctx, isSelected = false) {
+  /** Points along the component's outline, used for hit testing. */
+  getPath(breadboard) {
+    return this.pins.map(p => breadboard.getPin(p.pinId)).filter(Boolean);
+  }
+
+  /** Distance from a board point to the component, in board pixels. */
+  distanceTo(breadboard, x, y) {
+    const path = this.getPath(breadboard);
+    let min = Infinity;
+    for (let i = 0; i + 1 < path.length; i++) {
+      min = Math.min(min, distanceToSegment(x, y, path[i], path[i + 1]));
+    }
+    return min;
+  }
+
+  draw(ctx, breadboard, isSelected = false) {
     // Subclasses implement
   }
+}
+
+function distanceToSegment(x, y, a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / lenSq));
+  return Math.hypot(x - (a.x + t * dx), y - (a.y + t * dy));
+}
+
+/** Distance to a body centered on a point, zero inside its radius. */
+function distanceToBody(x, y, center, radius) {
+  return Math.max(0, Math.hypot(x - center.x, y - center.y) - radius);
 }
 
 // ----------------------------------------------------
@@ -88,10 +111,10 @@ export class PowerModuleComponent extends Component {
     
     // Connects to top rails (+ and -) and bottom rails (+ and -) at column 1 (or any designated col)
     this.pins = [
-      { id: 'tp_plus', name: 'Top VCC (+)', pinId: 'TP_PLUS_1', offsetCol: 0, isTop: true, polarity: '+' },
-      { id: 'tp_minus', name: 'Top GND (-)', pinId: 'TP_MINUS_1', offsetCol: 0, isTop: true, polarity: '-' },
-      { id: 'bp_plus', name: 'Bottom VCC (+)', pinId: 'BP_PLUS_1', offsetCol: 0, isTop: false, polarity: '+' },
-      { id: 'bp_minus', name: 'Bottom GND (-)', pinId: 'BP_MINUS_1', offsetCol: 0, isTop: false, polarity: '-' },
+      { id: 'tp_plus', name: 'Top VCC (+)', pinId: 'TP_PLUS_3', offsetCol: 0, isTop: true, polarity: '+' },
+      { id: 'tp_minus', name: 'Top GND (-)', pinId: 'TP_MINUS_3', offsetCol: 0, isTop: true, polarity: '-' },
+      { id: 'bp_plus', name: 'Bottom VCC (+)', pinId: 'BP_PLUS_3', offsetCol: 0, isTop: false, polarity: '+' },
+      { id: 'bp_minus', name: 'Bottom GND (-)', pinId: 'BP_MINUS_3', offsetCol: 0, isTop: false, polarity: '-' },
     ];
   }
 
@@ -99,15 +122,35 @@ export class PowerModuleComponent extends Component {
     this.isOn = !this.isOn;
   }
 
-  draw(ctx, breadboard, isSelected) {
+  /** PCB rectangle and on/off switch position, in board coordinates. */
+  getBounds(breadboard) {
     const pTopPlus = breadboard.getPin(this.pins[0].pinId);
     const pBotMinus = breadboard.getPin(this.pins[3].pinId);
-    if (!pTopPlus || !pBotMinus) return;
+    const x = pTopPlus.x - 45;
+    const y = pTopPlus.y - 28;
+    return {
+      x,
+      y,
+      w: 55,
+      h: pBotMinus.y - pTopPlus.y + 45,
+      switchX: x + 26,
+      switchY: y + 90
+    };
+  }
 
-    const x = pTopPlus.x - 30;
-    const y = pTopPlus.y - 25;
-    const w = 55;
-    const h = pBotMinus.y - pTopPlus.y + 45;
+  distanceTo(breadboard, px, py) {
+    const { x, y, w, h } = this.getBounds(breadboard);
+    const inside = px >= x && px <= x + w && py >= y && py <= y + h;
+    return inside ? 6 : Infinity; // legs and wires over the module are easier to grab
+  }
+
+  isOnSwitch(breadboard, px, py) {
+    const { switchX, switchY } = this.getBounds(breadboard);
+    return Math.hypot(px - switchX, py - switchY) <= 14;
+  }
+
+  draw(ctx, breadboard, isSelected) {
+    const { x, y, w, h, switchX, switchY } = this.getBounds(breadboard);
 
     ctx.save();
     
@@ -126,21 +169,20 @@ export class PowerModuleComponent extends Component {
     // Silk screen labels & details
     ctx.fillStyle = '#ffffff';
     ctx.font = 'bold 9px monospace';
-    ctx.fillText('MB-102', x + 8, y + 25);
-    ctx.fillText('POWER', x + 9, y + 38);
+    ctx.textAlign = 'left';
+    ctx.fillText('MB-102', x + 5, y + 45);
+    ctx.fillText('POWER', x + 8, y + 57);
 
     // USB / DC Jack representation
     ctx.fillStyle = '#94a3b8';
-    ctx.fillRect(x - 6, y + 50, 10, 20); // DC Jack
+    ctx.fillRect(x - 6, y + 64, 10, 20); // DC Jack
     ctx.fillStyle = '#475569';
-    ctx.fillRect(x - 4, y + 54, 6, 12);
+    ctx.fillRect(x - 4, y + 68, 6, 12);
 
     // Power Switch Button
-    const swX = x + 16;
-    const swY = y + 80;
     ctx.fillStyle = this.isOn ? '#ef4444' : '#64748b'; // Red push button
     ctx.beginPath();
-    ctx.arc(swX + 10, swY + 10, 9, 0, Math.PI * 2);
+    ctx.arc(switchX, switchY, 9, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 1.5;
@@ -187,7 +229,7 @@ export class PowerModuleComponent extends Component {
 // ----------------------------------------------------
 export class ResistorComponent extends Component {
   constructor(resistance = 220) {
-    super('resistor', `Resistor ${resistance}Ω`);
+    super('resistor', `Resistor ${formatResistance(resistance)}`);
     this.resistance = resistance; // in Ohms
     this.powerRating = 0.25; // 1/4W
     this.current = 0;
@@ -201,13 +243,7 @@ export class ResistorComponent extends Component {
 
   setResistance(val) {
     this.resistance = Math.max(1, Math.round(val));
-    this.name = `Resistor ${this.formatResistance(this.resistance)}`;
-  }
-
-  formatResistance(ohms) {
-    if (ohms >= 1000000) return `${(ohms / 1000000).toFixed(1).replace('.0', '')}MΩ`;
-    if (ohms >= 1000) return `${(ohms / 1000).toFixed(1).replace('.0', '')}kΩ`;
-    return `${ohms}Ω`;
+    this.name = `Resistor ${formatResistance(this.resistance)}`;
   }
 
   draw(ctx, breadboard, isSelected) {
@@ -246,7 +282,7 @@ export class ResistorComponent extends Component {
     ctx.stroke();
 
     // Color bands
-    const bands = getResistorColorBands(this.resistance);
+    const bands = getResistorBands(this.resistance).map(b => b.color);
     const bandWidth = 2.5;
     const bandOffsets = [-bodyLength * 0.3, -bodyLength * 0.1, bodyLength * 0.1, bodyLength * 0.32];
 
@@ -359,7 +395,6 @@ export class LedComponent extends Component {
       ctx.stroke();
     } else {
       // Active / Lit LED
-      const intensity = Math.min(1, Math.max(0.2, this.brightness));
       ctx.fillStyle = conf.hex;
       ctx.globalAlpha = 0.65 + 0.35 * this.brightness;
       ctx.beginPath();
@@ -406,16 +441,17 @@ export class PushButtonComponent extends Component {
     ];
   }
 
-  press() {
-    this.isPressed = true;
-  }
-
-  release() {
-    this.isPressed = false;
-  }
-
   toggle() {
     this.isPressed = !this.isPressed;
+  }
+
+  distanceTo(breadboard, x, y) {
+    const path = this.getPath(breadboard);
+    const center = {
+      x: path.reduce((sum, p) => sum + p.x, 0) / path.length,
+      y: path.reduce((sum, p) => sum + p.y, 0) / path.length
+    };
+    return distanceToBody(x, y, center, 18);
   }
 
   draw(ctx, breadboard, isSelected) {
@@ -503,6 +539,10 @@ export class PotentiometerComponent extends Component {
     return Math.max(1, this.totalResistance * (1 - this.ratio));
   }
 
+  distanceTo(breadboard, x, y) {
+    return distanceToBody(x, y, breadboard.getPin(this.pins[1].pinId), 16);
+  }
+
   draw(ctx, breadboard, isSelected) {
     const p1 = breadboard.getPin(this.pins[0].pinId);
     const pW = breadboard.getPin(this.pins[1].pinId);
@@ -563,6 +603,7 @@ export class PotentiometerComponent extends Component {
 export class LdrComponent extends Component {
   constructor() {
     super('ldr', 'Sensor LDR (Fotoresistor)');
+    this.current = 0;
     this.lightLevel = 0.5; // 0.0 (total darkness) to 1.0 (bright light)
     
     this.pins = [
@@ -700,6 +741,8 @@ export class TransistorNpnComponent extends Component {
     this.hfe = 150; // Current gain (beta)
     this.vbe = 0.7; // Base-emitter drop
     this.isConducting = false;
+    this.current = 0; // collector, in Amperes
+    this.baseCurrent = 0;
     
     // Collector, Base, Emitter
     this.pins = [
@@ -720,22 +763,30 @@ export class TransistorNpnComponent extends Component {
 
     ctx.save();
 
-    // TO-92 semi-circular plastic case
+    // TO-92 semi-circular plastic case. On the PN2222A the pins are E-B-C from left
+    // to right when looking at the flat side, so that side depends on the C -> E direction.
+    const angle = pC && pE ? Math.atan2(pE.y - pC.y, pE.x - pC.x) : 0;
     ctx.fillStyle = '#18181b';
     ctx.strokeStyle = isSelected ? '#38bdf8' : '#3f3f46';
     ctx.lineWidth = isSelected ? 2.5 : 1.5;
     ctx.beginPath();
-    ctx.arc(cx, cy, 9, Math.PI, 0, false);
+    ctx.arc(cx, cy, 11, angle, angle + Math.PI, false);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    // Labels
-    ctx.fillStyle = '#a1a1aa';
-    ctx.font = '7px sans-serif';
-    if (pC) ctx.fillText('C', pC.x - 2, pC.y - 4);
-    if (pB) ctx.fillText('B', pB.x - 2, pB.y - 4);
-    if (pE) ctx.fillText('E', pE.x - 2, pE.y - 4);
+    // Legs and labels
+    ctx.font = 'bold 8px sans-serif';
+    ctx.textAlign = 'center';
+    [[pC, 'C'], [pB, 'B'], [pE, 'E']].forEach(([p, letter]) => {
+      if (!p) return;
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#334155';
+      ctx.fillText(letter, p.x, p.y - 6);
+    });
 
     ctx.restore();
   }
@@ -765,6 +816,28 @@ export class WireComponent extends Component {
     ];
   }
 
+  /** Samples the same Bézier curve that draw() uses. */
+  getPath(breadboard) {
+    const [p1, p2] = super.getPath(breadboard);
+    const ctrl = this.getControlPoint(p1, p2);
+    return Array.from({ length: 13 }, (_, i) => {
+      const t = i / 12;
+      const u = 1 - t;
+      return {
+        x: u * u * p1.x + 2 * u * t * ctrl.x + t * t * p2.x,
+        y: u * u * p1.y + 2 * u * t * ctrl.y + t * t * p2.y
+      };
+    });
+  }
+
+  getControlPoint(p1, p2) {
+    const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    return {
+      x: (p1.x + p2.x) / 2,
+      y: (p1.y + p2.y) / 2 - Math.min(35, dist * 0.25)
+    };
+  }
+
   draw(ctx, breadboard, isSelected) {
     const p1 = breadboard.getPin(this.pins[0].pinId);
     const p2 = breadboard.getPin(this.pins[1].pinId);
@@ -773,17 +846,14 @@ export class WireComponent extends Component {
     ctx.save();
 
     // Draw flexible curved wire (Bézier curve)
-    const midX = (p1.x + p2.x) / 2;
-    const midY = (p1.y + p2.y) / 2;
-    const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-    const curveOffset = Math.min(35, dist * 0.25);
+    const ctrl = this.getControlPoint(p1, p2);
 
     // Wire shadow
     ctx.strokeStyle = 'rgba(0,0,0,0.3)';
     ctx.lineWidth = 4;
     ctx.beginPath();
     ctx.moveTo(p1.x + 2, p1.y + 4);
-    ctx.quadraticCurveTo(midX + 2, midY - curveOffset + 4, p2.x + 2, p2.y + 4);
+    ctx.quadraticCurveTo(ctrl.x + 2, ctrl.y + 4, p2.x + 2, p2.y + 4);
     ctx.stroke();
 
     // Outer wire jacket
@@ -792,7 +862,7 @@ export class WireComponent extends Component {
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(p1.x, p1.y);
-    ctx.quadraticCurveTo(midX, midY - curveOffset, p2.x, p2.y);
+    ctx.quadraticCurveTo(ctrl.x, ctrl.y, p2.x, p2.y);
     ctx.stroke();
 
     // Pin header connectors (male pin boots)
